@@ -57,12 +57,12 @@ catalogs:
     "@agntn/hashes": 0.7.2
     "@agntn/tools": 0.3.0
     # What @nuxtjs/mcp-toolkit asks for, so the toolkit, agents and the tests share one SDK.
-    "@modelcontextprotocol/sdk": 1.32.0
+    "@modelcontextprotocol/sdk": 1.32.2
     "@modelcontextprotocol/server": 2.2.0
     "@nuxtjs/mcp-toolkit": 0.23.0
     agents: 0.26.0
     better-sqlite3: 12.11.1
-    docus: 5.15.0
+    docus: 5.15.1
     nuxt: 4.6.4
     ufo: 1.6.4
     zod: 4.6.7
@@ -75,11 +75,11 @@ catalogs:
     "@iconify-json/vscode-icons": 1.2.96
     "@modelcontextprotocol/client": 2.2.0
     "@nuxt/content": 3.16.2
-    "@nuxt/ui": 4.12.0
+    "@nuxt/ui": 4.12.2
     "@oh-my-pi/pi-coding-agent": 18.16.0
     "@types/node": 26.2.0
     "@vueuse/core": 14.4.0
-    ai: 7.0.163
+    ai: 7.0.183
     obuild: 0.4.45
     shiki: 4.6.0
     typescript: 7.0.2
