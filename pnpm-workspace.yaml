@@ -54,8 +54,8 @@ catalog:
 catalogs:
   deps:
     "@agntn/encodings": 0.2.0
-    "@agntn/hashes": 0.7.2
-    "@agntn/tools": 0.3.0
+    "@agntn/hashes": 0.8.0
+    "@agntn/tools": 0.4.2
     # What @nuxtjs/mcp-toolkit asks for, so the toolkit, agents and the tests share one SDK.
     "@modelcontextprotocol/sdk": 1.32.2
     "@modelcontextprotocol/server": 2.2.0
@@ -67,7 +67,7 @@ catalogs:
     ufo: 1.6.4
     zod: 4.6.7
   dev:
-    "@agntn/ox": 0.1.0
+    "@agntn/ox": 0.2.0
     "@earendil-works/pi-coding-agent": 1.5.0
     "@iconify-json/lucide": 1.2.151
     "@iconify-json/simple-icons": 1.2.101
