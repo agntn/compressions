@@ -1,6 +1,6 @@
 import { builtins } from "./builtins.ts";
 import type { BytesInput } from "./bytes.ts";
-import { UnknownFormatError } from "./errors.ts";
+import { InvalidOptionError, UnknownFormatError } from "./errors.ts";
 import type {
   Compression,
   CompressionInfo,
@@ -103,8 +103,11 @@ export function containerOwner(name: string): [string, string] | undefined {
  *
  * @param name - Name as typed.
  * @returns {string} The registry name.
+ * @throws {InvalidOptionError} If the name isn't a string.
+ * @throws {UnknownFormatError} If no format answers to that name.
  */
 export function resolveFormat(name: string): string {
+  if (typeof name !== "string") throw new InvalidOptionError("format", name, "must be a string");
   const trimmed = name.trim();
   if (has(trimmed)) return trimmed;
   const wanted = bare(trimmed);
