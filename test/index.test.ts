@@ -86,6 +86,21 @@ describe("resolveFormat", () => {
     expect(resolveFormat("compress")).toBe("lzw");
   });
 
+  it("rejects a non-string even if its trim returns a registered name", () => {
+    const name = { trim: () => "deflate" };
+    expect(() => resolveFormat(name as unknown as string)).toThrow(InvalidOptionError);
+  });
+
+  it.each([
+    ["42", 42],
+    ["undefined", undefined],
+    ["a value with no text form", Object.create(null) as unknown],
+  ] as const)("names the invalid format argument (%s)", (text, name) => {
+    const run = () => compress(name as string, "hi");
+    expect(run).toThrow(InvalidOptionError);
+    expect(run).toThrow(`Invalid option format=${text}: must be a string`);
+  });
+
   it("points a container name at its format and container", () => {
     expect(() => resolveFormat("gzip")).toThrow(
       "gzip is a container, not a format: use deflate with container gzip",
@@ -96,6 +111,7 @@ describe("resolveFormat", () => {
   });
 
   it("names the available formats when nothing matches", () => {
+    expect(() => resolveFormat("42")).toThrow(UnknownFormatError);
     expect(() => resolveFormat("rar")).toThrow(UnknownFormatError);
     expect(() => resolveFormat("rar")).toThrow(
       "Unknown format: rar. Available: deflate, bzip2, lzma, zstd, brotli, lz4, lzw",
