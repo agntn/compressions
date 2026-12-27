@@ -51,7 +51,8 @@ function servesSource(): boolean {
 async function serveSourceMcp(): Promise<void> {
   const module: unknown = await import(sourceMcp.href);
   if (!isMcpModule(module)) throw new TypeError(`${sourceMcpPath} has no createMcpServer`);
-  const { serveStdio } = await import("@modelcontextprotocol/server/stdio");
+  // A static import would load the MCP SDK on every compression command.
+  const { serveStdio } = await import("@agntn/tools/stdio");
   serveStdio(() => module.createMcpServer());
 }
 
