@@ -342,15 +342,14 @@ async function connect(
     { versionNegotiation: { mode } },
   );
   clients.push(client);
-  await client.connect(
-    new StdioClientTransport({
-      command: process.execPath,
-      args: [join(root, "dist/cli.mjs"), "mcp"],
-      env: { ...env, ...extraEnv },
-      stderr: "ignore",
-    }),
-  );
-  return client;
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [join(root, "dist/cli.mjs"), "mcp"],
+    env: { ...env, ...extraEnv },
+    stderr: "ignore",
+  });
+  await client.connect(transport);
+  return { client, transport };
 }
 
 const builds = [
@@ -381,7 +380,7 @@ describe.skipIf(!existsSync(join(root, "dist/cli.mjs")))(
     });
 
     it.each(builds)("lets a client pinned to 2026 listen, from the $from", async ({ extraEnv }) => {
-      const client = await connect({ pin: "2026-07-28" }, extraEnv);
+      const { client } = await connect({ pin: "2026-07-28" }, extraEnv);
 
       expect(client.getNegotiatedProtocolVersion()).toBe("2026-07-28");
       const subscription = await client.listen({ toolsListChanged: true });
@@ -390,9 +389,26 @@ describe.skipIf(!existsSync(join(root, "dist/cli.mjs")))(
     });
 
     it.each(builds)(
+      "keeps 2026 subscriptions after a bare roots notification, from the $from",
+      async ({ extraEnv }) => {
+        const { client, transport } = await connect({ pin: "2026-07-28" }, extraEnv);
+        await client.discover();
+        await transport.send({
+          jsonrpc: "2.0",
+          method: "notifications/roots/list_changed",
+          params: {},
+        });
+
+        const subscription = await client.listen({ toolsListChanged: true });
+        await subscription.close();
+        expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(toolNames);
+      },
+    );
+
+    it.each(builds)(
       "still opens a 2025 client with initialize, from the $from",
       async ({ extraEnv }) => {
-        const client = await connect("legacy", extraEnv);
+        const { client } = await connect("legacy", extraEnv);
 
         expect(client.getNegotiatedProtocolVersion()).toMatch(/^2025-/u);
         expect((await client.listTools()).tools.map((tool) => tool.name)).toEqual(toolNames);
