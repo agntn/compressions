@@ -7,6 +7,7 @@ import type { CallToolResult } from "../docs/node_modules/@modelcontextprotocol/
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 import { deflate } from "../src/index.ts";
 import { callTool, createMcpServer, toolListings } from "../src/mcp.ts";
+import { serverInfo } from "../src/server-info.ts";
 
 /* The toolkit's entry pulls in Nitro, so the handler gets its options back and two page tools. */
 vi.mock(
@@ -81,6 +82,35 @@ describe("docs MCP tools", () => {
     expect(schemas).toEqual(
       toolListings.map(({ name, inputSchema }) => ({ name, schema: inputSchema })),
     );
+  });
+
+  it("advertises the tools the worker serves without losing the Docus pages", async () => {
+    const tools = await docsTools();
+    const card = {
+      serverInfo: { homepage: "https://compressions.agntn.dev" },
+      tools: tools.filter((tool) => !tool.name.startsWith("compressions_")),
+    };
+    type Hook = (event: unknown, card: unknown) => void;
+    const hooks = new Map<string, Hook>();
+    vi.stubGlobal("defineNitroPlugin", (plugin: unknown) => plugin);
+    try {
+      const plugin = await vi.importActual<{
+        default(app: { readonly hooks: { readonly hook: (name: string, fn: Hook) => void } }): void;
+      }>("../docs/server/plugins/server-card.ts");
+      plugin.default({ hooks: { hook: (name, fn) => hooks.set(name, fn) } });
+      hooks.get("agent-discovery:mcp-server-card")?.({}, card);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(card.tools.map(({ name, description }) => ({ name, description }))).toEqual(
+      tools.map(({ name, description }) => ({ name, description })),
+    );
+    expect(card.serverInfo).toMatchObject({
+      homepage: "https://compressions.agntn.dev",
+      description: serverInfo.description,
+      icons: serverInfo.icons,
+      version: serverInfo.version,
+    });
   });
 
   it("lists and answers exactly as the stdio server does", async () => {
