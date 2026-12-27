@@ -21,8 +21,11 @@ async function registerTool(name: string): Promise<ToolDefinition> {
   return (await registerOmpExtension(compressionsExtension)).tool(name);
 }
 
-function renderedText(component: unknown): string {
-  return (component as { text: string }).text;
+function renderedText(
+  component: Readonly<{ render(width: number): readonly string[] }> | undefined,
+): string {
+  if (!component) throw new Error("Missing OMP renderer");
+  return component.render(120).join("\n");
 }
 
 describe("omp compressions extension", () => {
@@ -78,7 +81,7 @@ describe("omp compressions extension", () => {
       ),
     );
 
-    expect(text).toBe("success:status.done accent(Decompress): muted(deflate AQUA+v9IZWxsbw==)");
+    expect(text).toBe("success(status.done) accent(Decompress): muted(deflate AQUA+v9IZWxsbw==)");
   });
 
   it("sanitizes model arguments and cuts long ones before sanitizing", async () => {
@@ -111,7 +114,7 @@ describe("omp compressions extension", () => {
       ),
     );
 
-    expect(text).toBe('muted:status.pending accent(Compress): muted(42 {"a":1})');
+    expect(text).toBe('muted(status.pending) accent(Compress): muted(42 {"a":1})');
   });
 
   it("summarizes results and sanitizes their data", async () => {
@@ -128,8 +131,9 @@ describe("omp compressions extension", () => {
         theme,
       ),
     );
-    expect(decoded).not.toMatch(CONTROL_BYTES);
-    expect(decoded).toContain("9 bytes");
+    const lines = decoded.split("\n");
+    expect(lines).toEqual([expect.stringContaining("9 bytes"), "toolOutput(ok)"]);
+    for (const line of lines) expect(line).not.toMatch(CONTROL_BYTES);
 
     const ranked = renderedText(
       identify.renderResult?.(
@@ -157,6 +161,8 @@ describe("omp compressions extension", () => {
       tool.renderResult?.(result, { expanded: false, isPartial: false }, theme),
     );
 
-    expect(text).toBe("error:status.error accent(Compression Formats) accent([read])");
+    expect(text).toBe(
+      "error(status.error) accent(Compression Formats) accent([read])\ntoolOutput(boom)",
+    );
   });
 });

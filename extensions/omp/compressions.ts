@@ -101,5 +101,5 @@ const renderers: Readonly<Record<string, OmpRenderers>> = {
 export default async function compressionsExtension(pi: ExtensionAPI): Promise<void> {
   pi.setLabel("Compressions");
   const { compressionTools } = await loadTools();
-  registerOmpTools(pi, compressionTools, { Text: pi.pi.Text, renderers });
+  registerOmpTools(pi, compressionTools, { renderers });
 }
