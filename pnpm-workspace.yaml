@@ -54,7 +54,7 @@ catalog:
 catalogs:
   deps:
     "@agntn/encodings": 0.2.0
-    "@agntn/hashes": 0.7.2
+    "@agntn/hashes": 0.8.0
     "@agntn/tools": 0.4.2
     # What @nuxtjs/mcp-toolkit asks for, so the toolkit, agents and the tests share one SDK.
     "@modelcontextprotocol/sdk": 1.32.2
