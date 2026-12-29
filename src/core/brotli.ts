@@ -495,29 +495,21 @@ function ferment(word: Uint8Array, at: number): number {
 }
 
 /**
- * Writes a dictionary word with one of the 121 transforms.
+ * Copies the word before a transform can change its case.
  *
- * @param out - Receives the bytes.
  * @param length - Word length, 4 to 24.
- * @param index - Word index in its length.
- * @param transform - Transform id, 0 to 120.
+ * @param index - Word index among words of that length.
+ * @returns {Uint8Array} The word before the transform.
  */
-function writeWord(out: Output, length: number, index: number, transform: number): void {
+function dictionaryWord(length: number, index: number): Uint8Array {
   const { bytes, offsets } = staticDictionary();
   const start = offsets[length]! + index * length;
-  let word = bytes.slice(start, start + length);
-  const [prefix, type, suffix] = TRANSFORMS[transform]!;
-  if (type >= 12) word = word.subarray(0, Math.max(0, length - (type - 11)));
-  else if (type >= 3) word = word.subarray(Math.min(length, type - 2));
-  if (type === 1 && word.length > 0) ferment(word, 0);
-  if (type === 2) for (let i = 0; i < word.length;) i += ferment(word, i);
-  for (const character of prefix) out.push(character.codePointAt(0)!);
-  out.append(word);
-  for (const character of suffix) out.push(character.codePointAt(0)!);
+  return bytes.slice(start, start + length);
 }
 
 /** Decoder state that lives across meta-blocks. */
 interface StreamState {
+  readonly reader: LsbReader;
   window: number;
   distances: [number, number, number, number];
 }
@@ -543,16 +535,15 @@ class MetaBlock {
   /**
    * Reads the meta-block header after its length fields.
    *
-   * @param reader - The bit reader.
-   * @param out - Receives the bytes.
+   * @param stream - The reader, window and last four distances.
    * @param length - Bytes the meta-block holds.
-   * @param stream - State across meta-blocks.
    */
-  constructor(reader: LsbReader, out: Output, length: number, stream: StreamState) {
+  constructor(stream: StreamState, length: number) {
+    const { reader } = stream;
     this.reader = reader;
-    this.out = out;
+    this.out = reader.out;
     this.stream = stream;
-    this.end = out.length + length;
+    this.end = reader.out.length + length;
     this.literalBlocks = readBlocks(reader);
     this.commandBlocks = readBlocks(reader);
     this.distanceBlocks = readBlocks(reader);
@@ -677,6 +668,26 @@ class MetaBlock {
   }
 
   /**
+   * Applies the transform and writes the word between its prefix and suffix.
+   *
+   * @param bytes - A copy of the dictionary word.
+   * @param transform - Transform id, 0 to 120.
+   */
+  private writeWord(bytes: Uint8Array, transform: number): void {
+    const { out } = this;
+    const { length } = bytes;
+    let word = bytes;
+    const [prefix, type, suffix] = TRANSFORMS[transform]!;
+    if (type >= 12) word = word.subarray(0, Math.max(0, length - (type - 11)));
+    else if (type >= 3) word = word.subarray(Math.min(length, type - 2));
+    if (type === 1 && word.length > 0) ferment(word, 0);
+    if (type === 2) for (let i = 0; i < word.length;) i += ferment(word, i);
+    for (const character of prefix) out.push(character.codePointAt(0)!);
+    out.append(word);
+    for (const character of suffix) out.push(character.codePointAt(0)!);
+  }
+
+  /**
    * Writes a dictionary word with its transform.
    *
    * @param id - Word index and transform, as the distance past the window gives them.
@@ -686,12 +697,12 @@ class MetaBlock {
     const { out, reader } = this;
     if (length < 4 || length > 24)
       throw out.fail(`dictionary word of length ${length}`, reader.byteOffset());
-    const bits = DICTIONARY_BITS[length]!;
-    const transform = Math.floor(id / 2 ** bits);
+    const count = 2 ** DICTIONARY_BITS[length]!;
+    const transform = Math.floor(id / count);
     if (transform >= TRANSFORMS.length)
       throw out.fail("dictionary transform out of range", reader.byteOffset());
     const before = out.length;
-    writeWord(out, length, id % 2 ** bits, transform);
+    this.writeWord(dictionaryWord(length, id % count), transform);
     if (out.length <= this.end) return;
     out.length = before;
     throw out.fail("dictionary word runs past the meta-block", reader.byteOffset());
@@ -752,16 +763,25 @@ function seek(reader: LsbReader, offset: number): void {
   reader.pos = offset;
 }
 
+/** The unit and minimum number of parts in a Brotli length field. */
+interface LengthEncoding {
+  width: number;
+  min: number;
+}
+
+const METADATA_LENGTH = { width: 8, min: 1 };
+const BLOCK_LENGTH = { width: 4, min: 4 };
+
 /**
- * Reads a length of `count` nibbles or bytes, refusing a needless zero at the top.
+ * Reads a length and rejects a redundant leading zero.
  *
  * @param reader - The bit reader.
- * @param count - How many parts.
- * @param width - Bits per part: 4 or 8.
- * @param min - Parts below which a zero top part is fine.
+ * @param count - Number of nibbles or bytes.
+ * @param encoding - The width and minimum count for this field.
  * @returns {number} The value.
  */
-function readLength(reader: LsbReader, count: number, width: number, min: number): number {
+function readLength(reader: LsbReader, count: number, encoding: Readonly<LengthEncoding>): number {
+  const { width, min } = encoding;
   let value = 0;
   for (let i = 0; i < count; i++) {
     const part = reader.bits(width);
@@ -780,7 +800,7 @@ function readLength(reader: LsbReader, count: number, width: number, min: number
 function skipMetadata(reader: LsbReader): void {
   if (reader.bits(1)) throw reader.out.fail("reserved metadata bit is set", reader.byteOffset());
   const bytes = reader.bits(2);
-  const skip = bytes === 0 ? 0 : readLength(reader, bytes, 8, 1) + 1;
+  const skip = bytes === 0 ? 0 : readLength(reader, bytes, METADATA_LENGTH) + 1;
   const at = alignZero(reader);
   if (at + skip > reader.data.length) throw reader.out.fail("unexpected end of data");
   seek(reader, at + skip);
@@ -803,11 +823,11 @@ function copyUncompressed(reader: LsbReader, length: number): void {
 /**
  * Reads one meta-block header and its content.
  *
- * @param reader - The bit reader.
- * @param stream - State across meta-blocks.
+ * @param stream - The reader, window and last four distances.
  * @returns {[boolean, boolean]} Whether it was the last one, and whether it held data.
  */
-function readMetaBlock(reader: LsbReader, stream: StreamState): [boolean, boolean] {
+function readMetaBlock(stream: StreamState): [boolean, boolean] {
+  const { reader } = stream;
   const last = reader.bits(1) === 1;
   if (last && reader.bits(1)) return [true, false];
   const nibbles = reader.bits(2);
@@ -815,9 +835,9 @@ function readMetaBlock(reader: LsbReader, stream: StreamState): [boolean, boolea
     skipMetadata(reader);
     return [last, false];
   }
-  const length = readLength(reader, nibbles + 4, 4, 4) + 1;
+  const length = readLength(reader, nibbles + 4, BLOCK_LENGTH) + 1;
   if (!last && reader.bits(1)) copyUncompressed(reader, length);
-  else new MetaBlock(reader, reader.out, length, stream).run();
+  else new MetaBlock(stream, length).run();
   return [last, true];
 }
 
@@ -831,13 +851,14 @@ function readMetaBlock(reader: LsbReader, stream: StreamState): [boolean, boolea
 function decompress(data: Uint8Array, out: Output): Details {
   const reader = new LsbReader(data, 0, out);
   const stream: StreamState = {
+    reader,
     window: (1 << readWindowBits(reader)) - 16,
     distances: [4, 11, 15, 16],
   };
   let blocks = 0;
   for (let last = false; !last;) {
     let held: boolean;
-    [last, held] = readMetaBlock(reader, stream);
+    [last, held] = readMetaBlock(stream);
     if (held) blocks++;
   }
   reader.checkEnd();

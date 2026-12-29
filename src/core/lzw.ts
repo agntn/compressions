@@ -25,6 +25,12 @@ function alignGroup(position: number, base: number, bits: number): number {
   return base + Math.ceil((position - base) / group) * group;
 }
 
+/** Code width and table clearing mode from the .Z header. */
+interface LzwHeader {
+  maxBits: number;
+  blockMode: boolean;
+}
+
 /** The state of a .Z reader: the table, the code width and where the current group began. */
 class LzwReader {
   private readonly data: Uint8Array;
@@ -46,10 +52,10 @@ class LzwReader {
   /**
    * @param data - The input, header included.
    * @param out - Receives the bytes.
-   * @param maxBits - Widest code.
-   * @param blockMode - Whether code 256 clears the table.
+   * @param header - The maximum code width and whether code 256 clears the table.
    */
-  constructor(data: Uint8Array, out: Output, maxBits: number, blockMode: boolean) {
+  constructor(data: Uint8Array, out: Output, header: Readonly<LzwHeader>) {
+    const { maxBits, blockMode } = header;
     this.blockMode = blockMode;
     this.data = data;
     this.out = out;
@@ -171,7 +177,7 @@ function decompress(data: Uint8Array, out: Output): Details {
   const blockMode = (flags & 0x80) !== 0;
   if (flags & 0x60) throw new UnsupportedError("lzw", "reserved .Z flags are set", { offset: 2 });
   if (maxBits < INIT_BITS || maxBits > 16) throw out.fail(`maximum code width ${maxBits}`, 2);
-  new LzwReader(data, out, maxBits, blockMode).run();
+  new LzwReader(data, out, { maxBits, blockMode }).run();
   return { bits: maxBits, blockMode };
 }
 

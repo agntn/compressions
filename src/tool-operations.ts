@@ -9,6 +9,7 @@
 
 import { base64 } from "@agntn/encodings/base64";
 import { hex } from "@agntn/encodings/hex";
+import { integerOption } from "./core/bytes.ts";
 import { InvalidOptionError, quote } from "./core/errors.ts";
 import { archiveOf, identify, peel, readable, type CompressionCandidate } from "./core/identify.ts";
 import { create, formatInfos } from "./core/registry.ts";
@@ -114,17 +115,24 @@ export interface InfoDetails {
 /** Characters of decompressed text shown per candidate before it is cut. */
 const PREVIEW_LENGTH = 200;
 
+const NAME_LENGTH = { max: MAX_NAME_LENGTH };
+const DATA_FORMAT = { allowed: DATA_FORMATS, fallback: "base64" } as const;
+
 /**
  * Checks a string argument.
  *
  * @param name - Argument name, for the error.
  * @param value - The value as passed.
- * @param max - Longest allowed length.
- * @param min - Shortest allowed length.
+ * @param length - Empty strings count only where the minimum is zero.
  * @returns {string} The value.
  */
-function stringArgument(name: string, value: unknown, max: number, min = 1): string {
+function stringArgument(
+  name: string,
+  value: unknown,
+  length: Readonly<{ min?: number; max: number }>,
+): string {
   if (typeof value !== "string") throw new InvalidOptionError(name, value, "must be a string");
+  const { min = 1, max } = length;
   if (value.length < min || value.length > max) {
     throw new InvalidOptionError(
       name,
@@ -140,44 +148,18 @@ function stringArgument(name: string, value: unknown, max: number, min = 1): str
  *
  * @param name - Argument name.
  * @param value - The value as passed.
- * @param allowed - Allowed values.
- * @param fallback - Value when it is absent.
+ * @param choices - The allowed strings and the default.
  * @returns {T} The value.
  */
 function enumArgument<T extends string>(
   name: string,
   value: unknown,
-  allowed: readonly T[],
-  fallback: T,
+  choices: Readonly<{ allowed: readonly T[]; fallback: NoInfer<T> }>,
 ): T {
-  if (value === undefined) return fallback;
-  if (typeof value === "string" && (allowed as readonly string[]).includes(value))
-    return value as T;
-  throw new InvalidOptionError(name, value, `use one of ${allowed.join(", ")}`);
-}
-
-/**
- * Checks an integer argument.
- *
- * @param name - Argument name.
- * @param value - The value as passed.
- * @param min - Smallest value.
- * @param max - Largest value.
- * @param fallback - Value when it is absent.
- * @returns {number} The value.
- */
-function integerArgument(
-  name: string,
-  value: unknown,
-  min: number,
-  max: number,
-  fallback: number,
-): number {
-  if (value === undefined) return fallback;
-  if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
-    throw new InvalidOptionError(name, value, `must be an integer from ${min} to ${max}`);
-  }
-  return value;
+  if (value === undefined) return choices.fallback;
+  const match = choices.allowed.find((choice) => choice === value);
+  if (match !== undefined) return match;
+  throw new InvalidOptionError(name, value, `use one of ${choices.allowed.join(", ")}`);
 }
 
 /**
@@ -312,10 +294,13 @@ export function compressionsCompress(
   params: Readonly<Record<string, unknown>>,
   limits: ToolLimits = TOOL_LIMITS,
 ): ToolResult<CompressDetails> {
-  const name = stringArgument("format", params["format"], MAX_NAME_LENGTH);
-  const input = stringArgument("input", params["input"], limits.input, 0);
-  const inputFormat = enumArgument("inputFormat", params["inputFormat"], INPUT_FORMATS, "utf8");
-  const dataFormat = enumArgument("dataFormat", params["dataFormat"], DATA_FORMATS, "base64");
+  const name = stringArgument("format", params["format"], NAME_LENGTH);
+  const input = stringArgument("input", params["input"], { min: 0, max: limits.input });
+  const inputFormat = enumArgument("inputFormat", params["inputFormat"], {
+    allowed: INPUT_FORMATS,
+    fallback: "utf8",
+  });
+  const dataFormat = enumArgument("dataFormat", params["dataFormat"], DATA_FORMAT);
   const format = create(name);
   const info = format.info();
   const { taken, ignored } = pickOptions(info, optionsArgument(params["options"]), false);
@@ -378,18 +363,27 @@ export function compressionsDecompress(
   params: Readonly<Record<string, unknown>>,
   limits: ToolLimits = TOOL_LIMITS,
 ): ToolResult<DecompressDetails> {
-  const name = stringArgument("format", params["format"], MAX_NAME_LENGTH);
-  const dataFormat = enumArgument("dataFormat", params["dataFormat"], DATA_FORMATS, "base64");
-  const data = bytesOf("data", stringArgument("data", params["data"], limits.input), dataFormat);
-  const wanted = enumArgument("outputFormat", params["outputFormat"], OUTPUT_FORMATS, "auto");
-  const offset = integerArgument("offset", params["offset"], 0, limits.output, 0);
-  const length = integerArgument(
-    "length",
-    params["length"],
-    1,
-    limits.shown,
-    Math.min(DEFAULT_SHOWN_BYTES, limits.shown),
+  const name = stringArgument("format", params["format"], NAME_LENGTH);
+  const dataFormat = enumArgument("dataFormat", params["dataFormat"], DATA_FORMAT);
+  const data = bytesOf(
+    "data",
+    stringArgument("data", params["data"], { max: limits.input }),
+    dataFormat,
   );
+  const wanted = enumArgument("outputFormat", params["outputFormat"], {
+    allowed: OUTPUT_FORMATS,
+    fallback: "auto",
+  });
+  const offset = integerOption("offset", params["offset"], {
+    min: 0,
+    max: limits.output,
+    fallback: 0,
+  });
+  const length = integerOption("length", params["length"], {
+    min: 1,
+    max: limits.shown,
+    fallback: Math.min(DEFAULT_SHOWN_BYTES, limits.shown),
+  });
   const partial = params["partial"] === true;
   const format = create(name);
   const info = format.info();
@@ -576,10 +570,18 @@ export function compressionsIdentify(
   params: Readonly<Record<string, unknown>>,
   limits: ToolLimits = TOOL_LIMITS,
 ): ToolResult<IdentifyDetails> {
-  const dataFormat = enumArgument("dataFormat", params["dataFormat"], DATA_FORMATS, "base64");
-  const data = bytesOf("data", stringArgument("data", params["data"], limits.input), dataFormat);
+  const dataFormat = enumArgument("dataFormat", params["dataFormat"], DATA_FORMAT);
+  const data = bytesOf(
+    "data",
+    stringArgument("data", params["data"], { max: limits.input }),
+    dataFormat,
+  );
   if (params["peel"] === true) {
-    const depth = integerArgument("depth", params["depth"], 1, MAX_LAYERS, MAX_LAYERS);
+    const depth = integerOption("depth", params["depth"], {
+      min: 1,
+      max: MAX_LAYERS,
+      fallback: MAX_LAYERS,
+    });
     return peeledAnswer(data, { depth, limits });
   }
   const { content, details } = rankedAnswer(data, limits.output);
@@ -651,7 +653,7 @@ export function compressionsInfo(
   const infos =
     name === undefined
       ? formatInfos()
-      : [create(stringArgument("format", name, MAX_NAME_LENGTH)).info()];
+      : [create(stringArgument("format", name, NAME_LENGTH)).info()];
   return {
     content: [{ type: "text", text: infos.map(infoText).join("\n") }],
     details: { formats: infos },

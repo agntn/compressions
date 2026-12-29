@@ -32,6 +32,12 @@ export function lzma2DictionaryByte(size: number): number {
   return byte;
 }
 
+/** Byte range containing the LZMA2 chunks. */
+interface Lzma2Range {
+  start: number;
+  end: number;
+}
+
 /** Reads LZMA2 chunks, keeping what each chunk needs reset before the next may come. */
 class Lzma2Reader {
   private readonly data: Uint8Array;
@@ -45,12 +51,12 @@ class Lzma2Reader {
 
   /**
    * @param data - The input.
-   * @param end - Offset after the block's compressed data.
    * @param out - Receives the bytes.
+   * @param range - Limits of the compressed data.
    */
-  constructor(data: Uint8Array, end: number, out: Output) {
+  constructor(data: Uint8Array, out: Output, range: Readonly<Lzma2Range>) {
     this.data = data;
-    this.end = end;
+    this.end = range.end;
     this.out = out;
     this.dictionaryStart = out.length;
   }
@@ -133,7 +139,7 @@ class Lzma2Reader {
   }
 
   /**
-   * Decodes a compressed chunk.
+   * Even a truncated chunk can yield bytes for partial reads.
    *
    * @param control - 0x80 to 0xff.
    * @param offset - Offset of the control byte.
@@ -145,38 +151,31 @@ class Lzma2Reader {
     const size = (control & 0x1f) * 0x10000 + ((data[offset + 1]! << 8) | data[offset + 2]!) + 1;
     const packed = ((data[offset + 3]! << 8) | data[offset + 4]!) + 1;
     const start = this.resetModel(control, offset + 5);
-    if (start + packed > this.end) {
-      // Cut short: decode what is there, so the error carries everything before the cut.
-      decodeLzma(this.model, data, start, this.end, out, size, this.dictionaryStart, false);
-      throw out.fail("unexpected end of data");
-    }
-    const run = decodeLzma(
-      this.model,
-      data,
+    const end = start + packed;
+    const run = decodeLzma(data, out, {
+      model: this.model,
       start,
-      start + packed,
-      out,
+      end: Math.min(end, this.end),
       size,
-      this.dictionaryStart,
-      false,
-    );
-    if (run.end !== start + packed)
-      throw out.fail("LZMA2 chunk size does not match its data", start);
-    return start + packed;
+      dictionaryStart: this.dictionaryStart,
+      allowMarker: false,
+    });
+    if (end > this.end) throw out.fail("unexpected end of data");
+    if (run.end !== end) throw out.fail("LZMA2 chunk size does not match its data", start);
+    return end;
   }
 }
 
 /**
- * Decodes LZMA2 chunks from `start` until the end chunk.
+ * Decodes LZMA2 chunks until the end chunk.
  *
  * @param data - The input.
- * @param start - First chunk.
- * @param end - Offset after the block's compressed data.
  * @param out - Receives the bytes.
+ * @param range - Limits of the compressed data.
  * @returns {number} Offset after the end chunk.
  */
-export function decodeLzma2(data: Uint8Array, start: number, end: number, out: Output): number {
-  return new Lzma2Reader(data, end, out).run(start);
+export function decodeLzma2(data: Uint8Array, out: Output, range: Readonly<Lzma2Range>): number {
+  return new Lzma2Reader(data, out, range).run(range.start);
 }
 
 /**
@@ -214,13 +213,13 @@ export function encodeLzma2(input: Uint8Array, encoder: LzmaEncoder): Uint8Array
   while (from < input.length) {
     if (reset >= 1) encoder.model.reset();
     const rc = new RangeEncoder(1 << 16);
-    const to = encoder.encode(
+    const to = encoder.encode({
       rc,
       from,
-      Math.min(from + CHUNK_UNPACKED, input.length),
-      0,
-      CHUNK_BUDGET,
-    );
+      to: Math.min(from + CHUNK_UNPACKED, input.length),
+      floor: 0,
+      budget: CHUNK_BUDGET,
+    });
     const packed = rc.finish();
     if (packed.length < to - from) {
       parts.push(chunkHeader(reset, to - from, packed.length), packed);

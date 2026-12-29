@@ -72,22 +72,28 @@ function crcOf(bytes: Uint8Array): number {
   return ((digest[0]! << 24) | (digest[1]! << 16) | (digest[2]! << 8) | digest[3]!) >>> 0;
 }
 
+/** Input and output shared by the streams in an xz file. */
+interface XzInput {
+  data: Uint8Array;
+  out: Output;
+}
+
+/** The fields protected by one CRC-32. */
+interface CrcFields {
+  covered: Uint8Array;
+  what: string;
+}
+
 /**
- * Checks a stored CRC-32 of a stream structure.
+ * Checks the stored CRC-32 of a stream structure.
  *
- * @param data - The input.
+ * @param input - The xz file and its output.
  * @param at - Offset of the stored CRC.
- * @param covered - What it covers.
- * @param what - Which structure, for the error.
- * @param out - The output, for errors.
+ * @param fields - The covered bytes and the structure's name.
  */
-function checkCrc(
-  data: Uint8Array,
-  at: number,
-  covered: Uint8Array,
-  what: string,
-  out: Output,
-): void {
+function checkCrc(input: Readonly<XzInput>, at: number, fields: Readonly<CrcFields>): void {
+  const { data, out } = input;
+  const { covered, what } = fields;
   if (at + 4 > data.length) throw out.fail("unexpected end of data");
   if (u32le(data, at) !== crcOf(covered)) {
     throw new ChecksumError("lzma", `xz ${what} CRC-32 does not match`, {
@@ -97,16 +103,20 @@ function checkCrc(
   }
 }
 
+/** Only the header or index can supply these fields. */
+interface Fields extends XzInput {
+  end: number;
+}
+
 /**
- * Reads a variable-length integer as xz writes them, seven bits per byte, lowest first.
+ * Reads a variable-length integer, seven bits per byte, lowest first.
  *
- * @param data - The input.
- * @param offset - Where it starts.
- * @param end - Offset it may not reach.
- * @param out - The output, for errors.
+ * @param fields - The header or index.
+ * @param offset - Where the integer starts.
  * @returns {[number, number]} The value and the offset after it.
  */
-function vli(data: Uint8Array, offset: number, end: number, out: Output): [number, number] {
+function vli(fields: Readonly<Fields>, offset: number): [number, number] {
+  const { data, end, out } = fields;
   let value = 0;
   for (let i = 0; i < 9 && offset + i < end; i++) {
     const byte = data[offset + i]!;
@@ -155,15 +165,22 @@ function test86(byte: number): boolean {
   return byte === 0 || byte === 0xff;
 }
 
+/** The bytes and starting address of one x86 filter pass. */
+interface X86Block {
+  bytes: Uint8Array;
+  start: number;
+}
+
 /**
- * Turns the absolute target of one x86 call or jump back into the relative one it was.
+ * Restores the relative target of an x86 call or jump.
  *
- * @param bytes - The block's output.
  * @param i - Offset of the E8 or E9 opcode.
- * @param position - Its position in the stream.
  * @param mask - The filter's mask of recent opcodes.
+ * @param block - The bytes and their starting address.
  */
-function convertX86(bytes: Uint8Array, i: number, position: number, mask: number): void {
+function convertX86(i: number, mask: number, block: Readonly<X86Block>): void {
+  const { bytes, start } = block;
+  const position = start + i;
   let source =
     (bytes[i + 1]! | (bytes[i + 2]! << 8) | (bytes[i + 3]! << 16) | (bytes[i + 4]! << 24)) >>> 0;
   let destination = (source - (position + 5)) >>> 0;
@@ -200,6 +217,7 @@ function ageMask(mask: number, gap: number): number {
  * @param start - The filter's start offset, usually 0.
  */
 function undoX86(bytes: Uint8Array, start: number): void {
+  const block = { bytes, start };
   let mask = 0;
   let previous = -5;
   for (let i = 0; i + 5 <= bytes.length; i++) {
@@ -208,7 +226,7 @@ function undoX86(bytes: Uint8Array, start: number): void {
     previous = i;
     const top = bytes[i + 4]!;
     if (test86(top) && mask >>> 1 <= 4 && mask >>> 1 !== 3) {
-      convertX86(bytes, i, start + i, mask);
+      convertX86(i, mask, block);
       i += 4;
       mask = 0;
     } else {
@@ -244,45 +262,35 @@ function filterName(id: number): string {
 }
 
 /**
- * Refuses a filter this reader cannot undo, or one in the wrong place.
+ * LZMA2 must come last. Delta and x86 can only precede it.
  *
  * @param id - Filter id.
- * @param last - Whether it is the last filter, which must be LZMA2.
- * @param offset - Where its entry starts, for errors.
- * @param out - The output, for errors.
+ * @param last - Whether it ends the chain.
+ * @returns {string | undefined} What this reader cannot undo, if anything.
  */
-function checkFilter(id: number, last: boolean, offset: number, out: Output): void {
+function unsupportedFilter(id: number, last: boolean): string | undefined {
   const supported = last ? id === LZMA2 : id === DELTA || id === X86;
-  if (supported) return;
+  if (supported) return undefined;
   const where =
     last === (id === LZMA2) ? "" : last ? " as the last filter" : " before the last filter";
-  throw new UnsupportedError("lzma", `xz ${filterName(id)} filter${where}`, {
-    offset,
-    partial: out.take(),
-  });
+  return `xz ${filterName(id)} filter${where}`;
 }
 
 /**
- * Reads one filter entry of a block header.
+ * Reads one filter and checks its place in the chain.
  *
- * @param data - The input.
- * @param offset - Where it starts.
- * @param end - End of the header fields.
- * @param last - Whether it must be LZMA2.
- * @param out - The output, for errors.
+ * @param offset - Where its entry starts.
+ * @param last - Whether this filter must be LZMA2.
+ * @param fields - The block header.
  * @returns {[Filter, number]} The filter and the offset after it.
  */
-function readFilter(
-  data: Uint8Array,
-  offset: number,
-  end: number,
-  last: boolean,
-  out: Output,
-): [Filter, number] {
-  const [id, at] = vli(data, offset, end, out);
-  const [length, from] = vli(data, at, end, out);
+function readFilter(offset: number, last: boolean, fields: Readonly<Fields>): [Filter, number] {
+  const { data, end, out } = fields;
+  const [id, at] = vli(fields, offset);
+  const [length, from] = vli(fields, at);
   if (from + length > end) throw out.fail("filter properties run past the header", from);
-  checkFilter(id, last, offset, out);
+  const problem = unsupportedFilter(id, last);
+  if (problem) throw new UnsupportedError("lzma", problem, { offset, partial: out.take() });
   const properties = data.subarray(from, from + length);
   if (last && (length !== 1 || properties[0]! > 40))
     throw out.fail("LZMA2 filter properties out of range", from);
@@ -292,28 +300,29 @@ function readFilter(
 /**
  * Reads and checks a block header.
  *
- * @param data - The input.
+ * @param input - The xz file and its output.
  * @param start - Offset of its size byte.
- * @param out - The output, for errors.
  * @returns {BlockHeader} What it says.
  */
-function readBlockHeader(data: Uint8Array, start: number, out: Output): BlockHeader {
+function readBlockHeader(input: Readonly<XzInput>, start: number): BlockHeader {
+  const { data, out } = input;
   const size = (data[start]! + 1) * 4;
   const end = start + size - 4;
   if (start + size > data.length) throw out.fail("unexpected end of data");
-  checkCrc(data, end, data.subarray(start, end), "block header", out);
+  checkCrc(input, end, { covered: data.subarray(start, end), what: "block header" });
   const flags = data[start + 1]!;
   if (flags & 0x3c)
     throw new UnsupportedError("lzma", "reserved xz block flags are set", { offset: start + 1 });
+  const fields = { data, out, end };
   let offset = start + 2;
   let compressedSize = -1;
   let uncompressedSize = -1;
-  if (flags & 0x40) [compressedSize, offset] = vli(data, offset, end, out);
-  if (flags & 0x80) [uncompressedSize, offset] = vli(data, offset, end, out);
+  if (flags & 0x40) [compressedSize, offset] = vli(fields, offset);
+  if (flags & 0x80) [uncompressedSize, offset] = vli(fields, offset);
   const filters: Filter[] = [];
   for (let i = 0; i <= (flags & 3); i++) {
     let filter: Filter;
-    [filter, offset] = readFilter(data, offset, end, i === (flags & 3), out);
+    [filter, offset] = readFilter(offset, i === (flags & 3), fields);
     filters.push(filter);
   }
   if (data.subarray(offset, end).some(Boolean))
@@ -363,17 +372,17 @@ function blockCheck(check: number, block: Uint8Array): Uint8Array | undefined {
 /**
  * Decodes a block's LZMA2 data and checks its sizes against the header.
  *
- * @param data - The input.
+ * @param input - The xz file and its output.
  * @param header - The block header.
- * @param out - Receives the bytes.
  * @returns {number} Offset after the compressed data.
  */
-function readBlockData(data: Uint8Array, header: Readonly<BlockHeader>, out: Output): number {
+function readBlockData(input: Readonly<XzInput>, header: Readonly<BlockHeader>): number {
+  const { data, out } = input;
   const from = out.length;
   const known = header.compressedSize >= 0;
   const limit = known ? header.dataStart + header.compressedSize : data.length;
   if (limit > data.length) throw out.fail("unexpected end of data");
-  const end = decodeLzma2(data, header.dataStart, limit, out);
+  const end = decodeLzma2(data, out, { start: header.dataStart, end: limit });
   if (known && end !== limit) throw out.fail("xz block compressed size does not match", end);
   if (header.uncompressedSize >= 0 && out.length - from !== header.uncompressedSize) {
     throw out.fail("xz block uncompressed size does not match", end);
@@ -381,23 +390,23 @@ function readBlockData(data: Uint8Array, header: Readonly<BlockHeader>, out: Out
   return end;
 }
 
+/** Header flags and observed block sizes for one stream. */
+interface XzStream extends XzInput {
+  flags: Uint8Array;
+  check: number;
+  records: ReadonlyArray<readonly [number, number]>;
+}
+
 /**
- * Checks the check after a block.
+ * Verifies the block check against the decoded bytes.
  *
- * @param data - The input.
  * @param at - Offset of the check.
- * @param check - The stream's check id.
  * @param block - The block's output.
- * @param out - The output, for errors.
+ * @param stream - The stream and its check type.
  * @returns {number} Offset after the check.
  */
-function checkBlock(
-  data: Uint8Array,
-  at: number,
-  check: number,
-  block: Uint8Array,
-  out: Output,
-): number {
+function checkBlock(at: number, block: Uint8Array, stream: Readonly<XzStream>): number {
+  const { data, out, check } = stream;
   const size = CHECK_SIZES[check]!;
   if (at + size > data.length) throw out.fail("unexpected end of data");
   const expected = blockCheck(check, block);
@@ -413,79 +422,64 @@ function checkBlock(
 /**
  * Reads one block: header, LZMA2 data, padding and check.
  *
- * @param data - The input.
+ * @param stream - The stream and its check type.
  * @param start - Offset of the block header.
- * @param out - Receives the bytes.
- * @param check - The stream's check id.
  * @returns {[number, number, number]} Offset after the block, its unpadded size and its output size.
  */
-function readBlock(
-  data: Uint8Array,
-  start: number,
-  out: Output,
-  check: number,
-): [number, number, number] {
-  const header = readBlockHeader(data, start, out);
+function readBlock(stream: Readonly<XzStream>, start: number): [number, number, number] {
+  const { data, out, check } = stream;
+  const header = readBlockHeader(stream, start);
   const from = out.length;
-  const dataEnd = readBlockData(data, header, out);
+  const dataEnd = readBlockData(stream, header);
   const block = out.bytes.subarray(from, out.length);
   undoFilters(block, header.filters, out);
   const padded = dataEnd + ((4 - ((dataEnd - start) % 4)) % 4);
   if (data.subarray(dataEnd, padded).some(Boolean))
     throw out.fail("xz block padding is not zero", dataEnd);
-  const end = checkBlock(data, padded, check, block, out);
+  const end = checkBlock(padded, block, stream);
   return [end, dataEnd - start + CHECK_SIZES[check]!, block.length];
 }
 
 /**
  * Reads the index after the blocks and checks it against them.
  *
- * @param data - The input.
+ * @param stream - The stream and the sizes of its decoded blocks.
  * @param start - Offset of its zero byte.
- * @param records - Unpadded and output size of each block.
- * @param out - The output, for errors.
  * @returns {number} Offset after the index.
  */
-function readIndex(
-  data: Uint8Array,
-  start: number,
-  records: ReadonlyArray<readonly [number, number]>,
-  out: Output,
-): number {
-  let [count, offset] = vli(data, start + 1, data.length, out);
+function readIndex(stream: Readonly<XzStream>, start: number): number {
+  const { data, out, records } = stream;
+  const fields = { data, out, end: data.length };
+  let [count, offset] = vli(fields, start + 1);
   if (count !== records.length) throw out.fail("xz index lists another number of blocks", offset);
   for (const [unpadded, size] of records) {
     let a: number;
     let b: number;
-    [a, offset] = vli(data, offset, data.length, out);
-    [b, offset] = vli(data, offset, data.length, out);
+    [a, offset] = vli(fields, offset);
+    [b, offset] = vli(fields, offset);
     if (a !== unpadded || b !== size) throw out.fail("xz index does not match the blocks", offset);
   }
   const padded = offset + ((4 - ((offset - start) % 4)) % 4);
   if (data.subarray(offset, padded).some(Boolean))
     throw out.fail("xz index padding is not zero", offset);
-  checkCrc(data, padded, data.subarray(start, padded), "index", out);
+  checkCrc(stream, padded, { covered: data.subarray(start, padded), what: "index" });
   return padded + 4;
 }
 
 /**
  * Reads and checks a stream footer.
  *
- * @param data - The input.
  * @param offset - Offset of the footer.
  * @param indexSize - Bytes of the index, CRC included.
- * @param flags - The stream flags from the header.
- * @param out - The output, for errors.
+ * @param stream - The stream and its header flags.
  */
-function readFooter(
-  data: Uint8Array,
-  offset: number,
-  indexSize: number,
-  flags: Uint8Array,
-  out: Output,
-): void {
+function readFooter(offset: number, indexSize: number, stream: Readonly<XzStream>): void {
+  const { data, flags, out } = stream;
   if (offset + 12 > data.length) throw out.fail("unexpected end of data");
-  checkCrc(data, offset, data.subarray(offset + 4, offset + 10), "stream footer", out);
+  checkCrc(stream, offset, {
+    covered: data.subarray(offset + 4, offset + 10),
+    what: "stream footer",
+  });
   if ((u32le(data, offset + 4) + 1) * 4 !== indexSize)
     throw out.fail("xz backward size does not match the index", offset + 4);
   if (!equalBytes(data.subarray(offset + 8, offset + 10), flags))
@@ -497,17 +491,17 @@ function readFooter(
 /**
  * Reads and checks a stream header.
  *
- * @param data - The input.
+ * @param input - The xz file and its output.
  * @param start - Offset of the stream.
- * @param out - The output, for errors.
  * @returns {Uint8Array} The two stream flag bytes.
  */
-function readStreamHeader(data: Uint8Array, start: number, out: Output): Uint8Array {
+function readStreamHeader(input: Readonly<XzInput>, start: number): Uint8Array {
+  const { data, out } = input;
   if (data.length - start < 24) throw out.fail("too short for an xz stream", start);
   if (!MAGIC.every((byte, i) => data[start + i] === byte))
     throw out.fail("not an xz stream", start);
   const flags = data.subarray(start + 6, start + 8);
-  checkCrc(data, start + 8, flags, "stream header", out);
+  checkCrc(input, start + 8, { covered: flags, what: "stream header" });
   if (flags[0] !== 0 || flags[1]! > 15)
     throw new UnsupportedError("lzma", "reserved xz stream flags are set", { offset: start + 6 });
   return flags;
@@ -516,27 +510,27 @@ function readStreamHeader(data: Uint8Array, start: number, out: Output): Uint8Ar
 /**
  * Reads one stream: header, blocks, index and footer.
  *
- * @param data - The input.
+ * @param input - The xz file, its output and the details collected so far.
  * @param start - Offset of the stream.
- * @param out - Receives the bytes.
- * @param details - Collects the first stream's check and the block count.
  * @returns {number} Offset after the stream.
  */
-function readStream(data: Uint8Array, start: number, out: Output, details: Details): number {
-  const flags = readStreamHeader(data, start, out);
+function readStream(input: Readonly<XzInput & { details: Details }>, start: number): number {
+  const { data, out, details } = input;
+  const flags = readStreamHeader(input, start);
   const check = flags[1]!;
   details["check"] ??=
     Object.entries(CHECK_IDS).find(([, id]) => id === check)?.[0] ?? `id ${check}`;
   const records: Array<[number, number]> = [];
+  const stream = { data, out, flags, check, records };
   let offset = start + 12;
   while (offset < data.length && data[offset] !== 0) {
-    const [end, unpadded, size] = readBlock(data, offset, out, check);
+    const [end, unpadded, size] = readBlock(stream, offset);
     records.push([unpadded, size]);
     offset = end;
   }
   if (offset >= data.length) throw out.fail("unexpected end of data");
-  const end = readIndex(data, offset, records, out);
-  readFooter(data, end, end - offset, flags, out);
+  const end = readIndex(stream, offset);
+  readFooter(end, end - offset, stream);
   details["blocks"] = Number(details["blocks"] ?? 0) + records.length;
   return end + 12;
 }
@@ -563,10 +557,11 @@ function skipPadding(data: Uint8Array, offset: number): number {
  */
 export function decodeXz(data: Uint8Array, out: Output): Details {
   const details: Details = {};
+  const input = { data, out, details };
   let streams = 0;
   let offset = 0;
   do {
-    offset = skipPadding(data, readStream(data, offset, out, details));
+    offset = skipPadding(data, readStream(input, offset));
     streams++;
   } while (offset < data.length && MAGIC.every((byte, i) => data[offset + i] === byte));
   if (streams > 1) details["streams"] = streams;
@@ -579,22 +574,21 @@ export function decodeXz(data: Uint8Array, out: Output): Details {
  *
  * @param input - The bytes.
  * @param encoder - The LZMA encoder over the input.
- * @param dictionary - Its dictionary size, for the filter properties.
- * @param check - The block check.
+ * @param options - The block check.
  * @returns {Uint8Array} The stream.
  */
 export function encodeXz(
   input: Uint8Array,
   encoder: LzmaEncoder,
-  dictionary: number,
-  check: XzCheck,
+  options: Readonly<{ check: XzCheck }>,
 ): Uint8Array {
-  const id = CHECK_IDS[check];
+  const id = CHECK_IDS[options.check];
   const flags = new Uint8Array([0, id]);
   const parts: Uint8Array[] = [new Uint8Array([...MAGIC, 0, id, ...le32(crcOf(flags))])];
   const records: number[] = [];
   if (input.length > 0) {
-    const header = new Uint8Array([2, 0, LZMA2, 1, lzma2DictionaryByte(dictionary), 0, 0, 0]);
+    const dictionary = lzma2DictionaryByte(encoder.dictionarySize);
+    const header = new Uint8Array([2, 0, LZMA2, 1, dictionary, 0, 0, 0]);
     const chunks = encodeLzma2(input, encoder);
     const padding = new Uint8Array((4 - (chunks.length % 4)) % 4);
     const digest = blockCheck(id, input)!;

@@ -141,8 +141,20 @@ function runLengths(lengths: Uint8Array): number[] {
 const CODE_LENGTH_EXTRA = [2, 3, 7] as const;
 const FIXED_DISTANCES = /* @__PURE__ */ new Uint8Array(30).fill(5);
 
+/** Code lengths for a fixed or dynamic block. */
+interface BlockCodes {
+  literalLengths: Uint8Array;
+  distanceLengths: Uint8Array;
+}
+
+const FIXED_CODES: Readonly<BlockCodes> = {
+  literalLengths: FIXED_LENGTHS,
+  distanceLengths: FIXED_DISTANCES,
+};
+
 /** The symbol counts of one block, and the extra bits its matches carry. */
 interface BlockStatistics {
+  block: Readonly<Block>;
   literals: Uint32Array;
   distances: Uint32Array;
   /** Distance code per symbol, for the matches. */
@@ -171,13 +183,11 @@ function statistics(block: Readonly<Block>): BlockStatistics {
     extraBits += LENGTH_EXTRA[code - 257]! + DISTANCE_EXTRA[distance]!;
   }
   literals[256] = 1;
-  return { literals, distances, distanceCodes, extraBits };
+  return { block, literals, distances, distanceCodes, extraBits };
 }
 
 /** A dynamic header: both codes and how the header writes them. */
-interface DynamicHeader {
-  literalLengths: Uint8Array;
-  distanceLengths: Uint8Array;
+interface DynamicHeader extends BlockCodes {
   literalCount: number;
   distanceCount: number;
   sequence: readonly number[];
@@ -187,22 +197,26 @@ interface DynamicHeader {
   bits: number;
 }
 
+/** Minimum alphabet sizes and the order used in the dynamic header. */
+interface Alphabet {
+  min: number;
+  order?: readonly number[];
+}
+
+const LITERAL_ALPHABET = { min: 257 };
+const DISTANCE_ALPHABET = { min: 1 };
+const CODE_LENGTH_ALPHABET = { min: 4, order: CODE_LENGTH_ORDER };
+
 /**
- * Counts the used length of a code length array from the end, down to a minimum.
+ * Trims trailing zeros without dropping below the alphabet's minimum size.
  *
- * @param lengths - Code lengths, or the code length code lengths read through `order`.
- * @param count - Full length.
- * @param min - Smallest count.
- * @param order - Order the header writes them in, when it is not the symbol order.
- * @returns {number} How many to write.
+ * @param lengths - Code lengths in symbol order.
+ * @param alphabet - The minimum size and any special header order.
+ * @returns {number} How many lengths to write.
  */
-function usedCount(
-  lengths: Uint8Array,
-  count: number,
-  min: number,
-  order?: readonly number[],
-): number {
-  let used = count;
+function usedCount(lengths: Uint8Array, alphabet: Readonly<Alphabet>): number {
+  const { min, order } = alphabet;
+  let used = lengths.length;
   while (used > min && lengths[order ? order[used - 1]! : used - 1] === 0) used--;
   return used;
 }
@@ -216,8 +230,8 @@ function usedCount(
 function dynamicHeader(stats: Readonly<BlockStatistics>): DynamicHeader {
   const literalLengths = codeLengths(stats.literals, 15);
   const distanceLengths = codeLengths(stats.distances, 15);
-  const literalCount = usedCount(literalLengths, 286, 257);
-  const distanceCount = usedCount(distanceLengths, 30, 1);
+  const literalCount = usedCount(literalLengths, LITERAL_ALPHABET);
+  const distanceCount = usedCount(distanceLengths, DISTANCE_ALPHABET);
   const all = new Uint8Array(literalCount + distanceCount);
   all.set(literalLengths.subarray(0, literalCount));
   all.set(distanceLengths.subarray(0, distanceCount), literalCount);
@@ -225,7 +239,7 @@ function dynamicHeader(stats: Readonly<BlockStatistics>): DynamicHeader {
   const frequencies = new Uint32Array(19);
   for (let i = 0; i < sequence.length; i += 2) frequencies[sequence[i]!]!++;
   const codeLengthLengths = codeLengths(frequencies, 7);
-  const codeLengthCount = usedCount(codeLengthLengths, 19, 4, CODE_LENGTH_ORDER);
+  const codeLengthCount = usedCount(codeLengthLengths, CODE_LENGTH_ALPHABET);
   let bits = 14 + 3 * codeLengthCount;
   for (let i = 0; i < sequence.length; i += 2) {
     const symbol = sequence[i]!;
@@ -247,15 +261,11 @@ function dynamicHeader(stats: Readonly<BlockStatistics>): DynamicHeader {
  * Bits the symbols of a block take with given codes, extra bits included.
  *
  * @param stats - The block's symbol counts.
- * @param literals - Literal and length code lengths.
- * @param distances - Distance code lengths.
+ * @param codes - The block's code lengths.
  * @returns {number} The size in bits.
  */
-function symbolBits(
-  stats: Readonly<BlockStatistics>,
-  literals: Uint8Array,
-  distances: Uint8Array,
-): number {
+function symbolBits(stats: Readonly<BlockStatistics>, codes: Readonly<BlockCodes>): number {
+  const { literalLengths: literals, distanceLengths: distances } = codes;
   let bits = stats.extraBits;
   for (let code = 0; code < 286; code++) bits += stats.literals[code]! * literals[code]!;
   for (let code = 0; code < 30; code++) bits += stats.distances[code]! * distances[code]!;
@@ -288,18 +298,16 @@ function writeDynamicHeader(writer: LsbWriter, header: Readonly<DynamicHeader>):
  * Writes the symbols of a block with its codes, then the end of block.
  *
  * @param writer - The output.
- * @param block - The symbols.
- * @param stats - Their distance codes.
- * @param literals - Literal and length code lengths.
- * @param distances - Distance code lengths.
+ * @param stats - The block and its distance codes.
+ * @param codes - The block's code lengths.
  */
 function writeSymbols(
   writer: LsbWriter,
-  block: Readonly<Block>,
   stats: Readonly<BlockStatistics>,
-  literals: Uint8Array,
-  distances: Uint8Array,
+  codes: Readonly<BlockCodes>,
 ): void {
+  const { block } = stats;
+  const { literalLengths: literals, distanceLengths: distances } = codes;
   const literalCodes = reversedCodes(literals);
   const distanceCodes = reversedCodes(distances);
   for (let i = 0; i < block.count; i++) {
@@ -313,44 +321,6 @@ function writeSymbols(
     writer.put(block.distances[i]! - DISTANCE_BASE[distance]!, DISTANCE_EXTRA[distance]!);
   }
   writer.put(literalCodes[256]!, literals[256]!);
-}
-
-/**
- * Writes one block in whichever form is smallest: stored, fixed codes or dynamic codes.
- *
- * @param writer - The output.
- * @param block - The symbols.
- * @param input - The input, for a stored copy.
- * @param end - Input offset after the block.
- * @param last - Whether this is the final block.
- */
-function writeBlock(
-  writer: LsbWriter,
-  block: Readonly<Block>,
-  input: Uint8Array,
-  end: number,
-  last: boolean,
-): void {
-  const stats = statistics(block);
-  const header = dynamicHeader(stats);
-  const dynamicBits =
-    header.bits + symbolBits(stats, header.literalLengths, header.distanceLengths);
-  const fixedBits = symbolBits(stats, FIXED_LENGTHS, FIXED_DISTANCES);
-  const raw = end - block.start;
-  const storedBits = (raw + 5 * Math.max(1, Math.ceil(raw / 65535))) * 8 + 7;
-  if (storedBits <= Math.min(dynamicBits, fixedBits)) {
-    writeStored(writer, input.subarray(block.start, end), last);
-    return;
-  }
-  const fixed = fixedBits <= dynamicBits;
-  writer.put(last ? 1 : 0, 1);
-  writer.put(fixed ? 1 : 2, 2);
-  if (fixed) {
-    writeSymbols(writer, block, stats, FIXED_LENGTHS, FIXED_DISTANCES);
-  } else {
-    writeDynamicHeader(writer, header);
-    writeSymbols(writer, block, stats, header.literalLengths, header.distanceLengths);
-  }
 }
 
 /**
@@ -375,6 +345,12 @@ function writeStored(writer: LsbWriter, bytes: Uint8Array, last: boolean): void 
   } while (offset < bytes.length);
 }
 
+/** Bounds shared by all candidates in one hash chain search. */
+interface MatchSearch {
+  pos: number;
+  limit: number;
+}
+
 /** LZ77 over hash chains, with zlib's greedy and lazy matching, feeding blocks to a writer. */
 class Deflater {
   private readonly input: Uint8Array;
@@ -383,6 +359,7 @@ class Deflater {
   private readonly head = new Int32Array(HASH_SIZE).fill(-1);
   private readonly previous = new Int32Array(WINDOW).fill(-1);
   private readonly block = new Block();
+  private readonly search: MatchSearch = { pos: 0, limit: 0 };
   /** Distance of the match `longest` found last. */
   private distance = 0;
 
@@ -424,11 +401,14 @@ class Deflater {
   private longest(pos: number, first: number, best: number): number {
     const limit = Math.min(MAX_MATCH, this.input.length - pos);
     if (limit < MIN_MATCH) return best;
+    const { search } = this;
+    search.pos = pos;
+    search.limit = limit;
     const enough = Math.min(this.tuning.nice, limit);
     const stop = Math.max(pos - WINDOW, -1);
     let steps = best >= this.tuning.good ? this.tuning.chain >> 2 : this.tuning.chain;
     for (let candidate = first; candidate > stop && steps > 0; steps--) {
-      const run = this.matchAt(pos, candidate, best, limit);
+      const run = this.matchAt(candidate, best, search);
       if (run > best) {
         best = run;
         this.distance = pos - candidate;
@@ -443,14 +423,14 @@ class Deflater {
   /**
    * Measures a match, skipping candidates that cannot beat `best`.
    *
-   * @param pos - Where the match would start.
    * @param candidate - Earlier position.
    * @param best - Length to beat.
-   * @param limit - Longest match allowed.
+   * @param search - Match position and length limit.
    * @returns {number} The match length, or 0.
    */
-  private matchAt(pos: number, candidate: number, best: number, limit: number): number {
+  private matchAt(candidate: number, best: number, search: Readonly<MatchSearch>): number {
     const { input } = this;
+    const { pos, limit } = search;
     if (input[candidate + best] !== input[pos + best] || input[candidate] !== input[pos]) return 0;
     let run = 1;
     while (run < limit && input[candidate + run] === input[pos + run]) run++;
@@ -482,6 +462,31 @@ class Deflater {
   }
 
   /**
+   * Writes the smallest block: stored, fixed codes or dynamic codes.
+   *
+   * @param end - Input offset after the block.
+   * @param last - Whether this is the final block.
+   */
+  private writeBlock(end: number, last: boolean): void {
+    const { writer, block, input } = this;
+    const stats = statistics(block);
+    const header = dynamicHeader(stats);
+    const dynamicBits = header.bits + symbolBits(stats, header);
+    const fixedBits = symbolBits(stats, FIXED_CODES);
+    const raw = end - block.start;
+    const storedBits = (raw + 5 * Math.max(1, Math.ceil(raw / 65535))) * 8 + 7;
+    if (storedBits <= Math.min(dynamicBits, fixedBits)) {
+      writeStored(writer, input.subarray(block.start, end), last);
+      return;
+    }
+    const fixed = fixedBits <= dynamicBits;
+    writer.put(last ? 1 : 0, 1);
+    writer.put(fixed ? 1 : 2, 2);
+    if (!fixed) writeDynamicHeader(writer, header);
+    writeSymbols(writer, stats, fixed ? FIXED_CODES : header);
+  }
+
+  /**
    * Writes the block once it is full, or when it is the last one.
    *
    * @param end - Input offset after the symbols in it.
@@ -489,7 +494,7 @@ class Deflater {
    */
   flush(end: number, last: boolean): void {
     if (!last && this.block.count < BLOCK_SYMBOLS) return;
-    writeBlock(this.writer, this.block, this.input, end, last);
+    this.writeBlock(end, last);
     this.block.count = 0;
     this.block.start = end;
   }
@@ -561,7 +566,7 @@ class Deflater {
  * @returns {Uint8Array} The deflate data.
  */
 export function deflateRaw(input: Uint8Array, options?: Readonly<DeflateOptions>): Uint8Array {
-  const level = integerOption("level", options?.level, 0, 9, 6);
+  const level = integerOption("level", options?.level, { min: 0, max: 9, fallback: 6 });
   const writer = new LsbWriter(Math.ceil(input.length / 2) + 64);
   if (level === 0) {
     writeStored(writer, input, true);

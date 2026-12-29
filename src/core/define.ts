@@ -88,22 +88,18 @@ function containerOf(info: CompressionInfo, value: unknown): string {
 /**
  * Finds the descriptor of an option the call may pass, or explains why there is none.
  *
- * @param info - The format's metadata.
- * @param name - Option name.
- * @param value - Its value, for the error.
- * @param decoding - Whether only options marked `decode` count.
- * @param container - The chosen container.
+ * @param entry - Option name and the value to show in an error.
+ * @param scope - The format, direction and container of this call.
  * @returns {CompressionOption} The descriptor.
  */
 function declared(
-  info: CompressionInfo,
-  name: string,
-  value: unknown,
-  decoding: boolean,
-  container: string,
+  entry: readonly [name: string, value: unknown],
+  scope: Readonly<{ info: CompressionInfo; decoding: boolean; container: string }>,
 ): CompressionOption {
-  const allowed = info.options.filter((entry) => !decoding || entry.decode === true);
-  const option = allowed.find((entry) => entry.name === name);
+  const [name, value] = entry;
+  const { info, decoding, container } = scope;
+  const allowed = decoding ? info.options.filter((option) => option.decode === true) : info.options;
+  const option = allowed.find((candidate) => candidate.name === name);
   if (!option) {
     const names = allowed.map((entry) => entry.name);
     const reason =
@@ -153,11 +149,12 @@ function checkedOptions(
   const entries = optionEntries(options);
   const container = containerOf(info, entries.find(([name]) => name === "container")?.[1]);
   const checked: Record<string, string | number | boolean> = { container };
-  const skipped = (name: string, value: unknown): boolean =>
-    value === undefined || name === "container" || (decoding && DECOMPRESS_KEYS.has(name));
-  for (const [name, value] of entries) {
-    if (skipped(name, value)) continue;
-    checkValue(declared(info, name, value, decoding, container), value);
+  const scope = { info, decoding, container };
+  for (const entry of entries) {
+    const [name, value] = entry;
+    if (value === undefined || name === "container" || (decoding && DECOMPRESS_KEYS.has(name)))
+      continue;
+    checkValue(declared(entry, scope), value);
     checked[name] = value as string | number | boolean;
   }
   return checked as CompressOptions & { container: string };

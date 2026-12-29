@@ -64,70 +64,143 @@ function xxh32(bytes: Uint8Array): number {
   return ((digest[0]! << 24) | (digest[1]! << 16) | (digest[2]! << 8) | digest[3]!) >>> 0;
 }
 
-/**
- * Reads a length from its token nibble and, at 15, the bytes that extend it: each adds up to 255,
- * and 255 means another follows.
- *
- * @param nibble - The nibble from the token.
- * @param data - The input.
- * @param pos - Where extension bytes would start.
- * @param end - End of the block.
- * @param out - The output, for errors.
- * @returns {[number, number]} The length and the position after it.
- */
-function readLength(
-  nibble: number,
-  data: Uint8Array,
-  pos: number,
-  end: number,
-  out: Output,
-): [number, number] {
-  if (nibble !== 15) return [nibble, pos];
-  let total = 15;
-  let byte = 255;
-  while (byte === 255) {
-    if (pos >= end) throw out.fail("unexpected end of block");
-    byte = data[pos++]!;
-    total += byte;
-  }
-  return [total, pos];
-}
+/** Reads LZ4 blocks from either container, keeping offsets relative to the input. */
+class BlockReader {
+  readonly data: Uint8Array;
+  readonly out: Output;
+  pos = 0;
 
-/**
- * Decodes one LZ4 block into `out`.
- *
- * @param data - The input.
- * @param start - First byte of the block.
- * @param end - Offset after its last byte.
- * @param out - Receives the bytes.
- * @param floor - Output offset before which no match may reach.
- */
-function decodeBlock(
-  data: Uint8Array,
-  start: number,
-  end: number,
-  out: Output,
-  floor: number,
-): void {
-  let pos = start;
-  while (pos < end) {
-    const token = data[pos++]!;
-    let literals: number;
-    [literals, pos] = readLength(token >>> 4, data, pos, end, out);
-    if (pos + literals > end) throw out.fail("literals run past the block", pos);
-    out.append(data.subarray(pos, pos + literals));
-    pos += literals;
-    if (pos === end) return;
-    if (pos + 2 > end) throw out.fail("unexpected end of block");
-    const offset = data[pos]! | (data[pos + 1]! << 8);
-    if (offset === 0 || offset > out.length - floor)
-      throw out.fail(`match offset ${offset} reaches before the start`, pos);
-    pos += 2;
-    let length: number;
-    [length, pos] = readLength(token & 15, data, pos, end, out);
-    out.copy(offset, length + MIN_MATCH);
+  /**
+   * @param data - The input.
+   * @param out - Receives the decoded bytes.
+   */
+  constructor(data: Uint8Array, out: Output) {
+    this.data = data;
+    this.out = out;
   }
-  throw out.fail("block ends without its last literals", end);
+
+  /**
+   * Reads extension bytes for a length of 15, continuing after each 255.
+   *
+   * @param nibble - The length from the token.
+   * @param end - Offset after the block.
+   * @returns {number} The full length.
+   */
+  private readLength(nibble: number, end: number): number {
+    if (nibble !== 15) return nibble;
+    let total = 15;
+    let byte = 255;
+    while (byte === 255) {
+      if (this.pos >= end) throw this.out.fail("unexpected end of block");
+      byte = this.data[this.pos++]!;
+      total += byte;
+    }
+    return total;
+  }
+
+  /**
+   * Decodes one compressed block.
+   *
+   * @param end - Offset after the block.
+   * @param floor - Earliest output offset a match may reach.
+   */
+  decodeBlock(end: number, floor: number): void {
+    const { data, out } = this;
+    while (this.pos < end) {
+      const token = data[this.pos++]!;
+      const literals = this.readLength(token >>> 4, end);
+      if (this.pos + literals > end) throw out.fail("literals run past the block", this.pos);
+      out.append(data.subarray(this.pos, this.pos + literals));
+      this.pos += literals;
+      if (this.pos === end) return;
+      if (this.pos + 2 > end) throw out.fail("unexpected end of block");
+      const offset = data[this.pos]! | (data[this.pos + 1]! << 8);
+      if (offset === 0 || offset > out.length - floor)
+        throw out.fail(`match offset ${offset} reaches before the start`, this.pos);
+      this.pos += 2;
+      const length = this.readLength(token & 15, end);
+      out.copy(offset, length + MIN_MATCH);
+    }
+    throw out.fail("block ends without its last literals", end);
+  }
+
+  /**
+   * Rejects unsupported versions, reserved bits and frames that need a dictionary.
+   *
+   * @param flags - The FLG byte.
+   * @param descriptor - The BD byte.
+   */
+  checkFlags(flags: number, descriptor: number): void {
+    const { pos, out } = this;
+    if (flags >>> 6 !== 1)
+      throw new UnsupportedError("lz4", `frame version ${flags >>> 6}`, { offset: pos });
+    if (flags & 2 || descriptor & 0x8f) throw out.fail("reserved frame bits are set", pos);
+    if (flags & 1)
+      throw new UnsupportedError("lz4", "frame needs a dictionary", {
+        offset: pos,
+        partial: out.take(),
+      });
+  }
+
+  /**
+   * Reads and checks the next XXH32 checksum.
+   *
+   * @param bytes - The bytes it covers.
+   * @param what - Which checksum to name in an error.
+   */
+  checkXxh32(bytes: Uint8Array, what: string): void {
+    const { data, pos, out } = this;
+    if (pos + 4 > data.length) throw out.fail("unexpected end of data");
+    if (u32le(data, pos) !== xxh32(bytes)) {
+      throw new ChecksumError("lz4", `${what} does not match`, {
+        offset: pos,
+        partial: out.take(),
+      });
+    }
+    this.pos += 4;
+  }
+
+  /**
+   * Reads one frame block and its optional checksum.
+   *
+   * @param word - Block size, high bit set for uncompressed data.
+   * @param frame - The frame settings and history boundary.
+   */
+  private readBlock(word: number, frame: Readonly<FrameBlocks>): void {
+    const { data, pos: offset, out } = this;
+    const { header, from } = frame;
+    const size = word & 0x7fffffff;
+    if (size > header.blockSize)
+      throw out.fail("block is bigger than the frame allows", offset - 4);
+    if (offset + size > data.length) throw out.fail("unexpected end of data");
+    const blockStart = out.length;
+    const end = offset + size;
+    if (word & 0x80000000) {
+      out.append(data.subarray(offset, end));
+      this.pos = end;
+    } else this.decodeBlock(end, header.independent ? blockStart : from);
+    if (out.length - blockStart > header.blockSize)
+      throw out.fail("block decodes past the frame's block size", offset);
+    if (header.blockChecksum) this.checkXxh32(data.subarray(offset, end), "block checksum");
+  }
+
+  /**
+   * Reads the blocks of a frame up to its end mark.
+   *
+   * @param header - The frame descriptor.
+   */
+  readBlocks(header: Readonly<FrameHeader>): void {
+    const { data, out } = this;
+    const frame = { header, from: out.length };
+    this.pos = header.end;
+    for (;;) {
+      if (this.pos + 4 > data.length) throw out.fail("unexpected end of data");
+      const word = u32le(data, this.pos);
+      this.pos += 4;
+      if (word === 0) return;
+      this.readBlock(word, frame);
+    }
+  }
 }
 
 /** Writes an LZ4 block: sequences of a token, literals, an offset and length bytes. */
@@ -218,37 +291,17 @@ interface FrameHeader {
 }
 
 /**
- * Refuses a frame version, reserved bits or a dictionary this reader does not take.
- *
- * @param flags - The FLG byte.
- * @param descriptor - The BD byte.
- * @param start - Offset of FLG, for errors.
- * @param out - The output, for errors.
- */
-function checkFlags(flags: number, descriptor: number, start: number, out: Output): void {
-  if (flags >>> 6 !== 1)
-    throw new UnsupportedError("lz4", `frame version ${flags >>> 6}`, { offset: start });
-  if (flags & 2 || descriptor & 0x8f) throw out.fail("reserved frame bits are set", start);
-  if (flags & 1)
-    throw new UnsupportedError("lz4", "frame needs a dictionary", {
-      offset: start,
-      partial: out.take(),
-    });
-}
-
-/**
  * Reads and checks a frame descriptor.
  *
- * @param data - The input.
- * @param start - Offset of the FLG byte.
- * @param out - The output, for errors.
- * @returns {FrameHeader} What it says.
+ * @param reader - The reader at the FLG byte.
+ * @returns {FrameHeader} The frame settings and first block offset.
  */
-function readHeader(data: Uint8Array, start: number, out: Output): FrameHeader {
+function readHeader(reader: Readonly<BlockReader>): FrameHeader {
+  const { data, pos: start, out } = reader;
   if (start + 3 > data.length) throw out.fail("unexpected end of data");
   const flags = data[start]!;
   const descriptor = data[start + 1]!;
-  checkFlags(flags, descriptor, start, out);
+  reader.checkFlags(flags, descriptor);
   const blockSize = BLOCK_SIZES[(descriptor >>> 4) & 7];
   if (!blockSize) throw out.fail(`block size id ${(descriptor >>> 4) & 7}`, start + 1);
   const sized = (flags & 8) !== 0;
@@ -270,100 +323,32 @@ function readHeader(data: Uint8Array, start: number, out: Output): FrameHeader {
   };
 }
 
-/**
- * Checks a stored XXH32 against bytes.
- *
- * @param data - The input.
- * @param at - Offset of the stored checksum.
- * @param bytes - What it covers.
- * @param what - Which checksum, for the error.
- * @param out - The output, for errors.
- */
-function checkXxh32(
-  data: Uint8Array,
-  at: number,
-  bytes: Uint8Array,
-  what: string,
-  out: Output,
-): void {
-  if (at + 4 > data.length) throw out.fail("unexpected end of data");
-  if (u32le(data, at) !== xxh32(bytes)) {
-    throw new ChecksumError("lz4", `${what} does not match`, { offset: at, partial: out.take() });
-  }
+/** The frame descriptor and the start of its match history. */
+interface FrameBlocks {
+  header: Readonly<FrameHeader>;
+  from: number;
 }
 
 /**
- * Reads one block of a frame after its size word, and its checksum when the frame has them.
+ * Reads an LZ4 frame after its magic.
  *
- * @param data - The input.
- * @param offset - Offset of the block data.
- * @param word - The size word: size, and the top bit for an uncompressed block.
- * @param header - The frame descriptor.
- * @param out - Receives the bytes.
- * @param floor - Output offset no match may reach before.
- * @returns {number} Offset after the block.
- */
-function readBlock(
-  data: Uint8Array,
-  offset: number,
-  word: number,
-  header: Readonly<FrameHeader>,
-  out: Output,
-  floor: number,
-): number {
-  const size = word & 0x7fffffff;
-  if (size > header.blockSize) throw out.fail("block is bigger than the frame allows", offset - 4);
-  if (offset + size > data.length) throw out.fail("unexpected end of data");
-  const blockStart = out.length;
-  if (word & 0x80000000) out.append(data.subarray(offset, offset + size));
-  else decodeBlock(data, offset, offset + size, out, header.independent ? blockStart : floor);
-  if (out.length - blockStart > header.blockSize)
-    throw out.fail("block decodes past the frame's block size", offset);
-  if (!header.blockChecksum) return offset + size;
-  checkXxh32(data, offset + size, data.subarray(offset, offset + size), "block checksum", out);
-  return offset + size + 4;
-}
-
-/**
- * Reads the blocks of a frame up to its end mark.
- *
- * @param data - The input.
- * @param header - The frame descriptor.
- * @param out - Receives the bytes.
- * @returns {number} Offset after the end mark.
- */
-function readBlocks(data: Uint8Array, header: Readonly<FrameHeader>, out: Output): number {
-  const from = out.length;
-  let offset = header.end;
-  for (;;) {
-    if (offset + 4 > data.length) throw out.fail("unexpected end of data");
-    const word = u32le(data, offset);
-    if (word === 0) return offset + 4;
-    offset = readBlock(data, offset + 4, word, header, out, from);
-  }
-}
-
-/**
- * Reads an LZ4 frame from `start`, after its magic.
- *
- * @param data - The input.
- * @param start - Offset of the frame descriptor.
- * @param out - Receives the bytes.
+ * @param reader - The reader at the frame descriptor.
  * @param details - Collects the first frame's flags and the frame count.
  * @returns {number} Offset after the frame.
  */
-function readFrame(data: Uint8Array, start: number, out: Output, details: Details): number {
-  const header = readHeader(data, start, out);
+function readFrame(reader: Readonly<BlockReader>, details: Details): number {
+  const header = readHeader(reader);
+  const { out } = reader;
   const from = out.length;
-  let offset = readBlocks(data, header, out);
+  reader.readBlocks(header);
   const content = out.bytes.subarray(from, out.length);
   if (header.contentSize >= 0 && content.length !== header.contentSize) {
-    throw new ChecksumError("lz4", "content size does not match", { offset, partial: out.take() });
+    throw new ChecksumError("lz4", "content size does not match", {
+      offset: reader.pos,
+      partial: out.take(),
+    });
   }
-  if (header.contentChecksum) {
-    checkXxh32(data, offset, content, "content checksum", out);
-    offset += 4;
-  }
+  if (header.contentChecksum) reader.checkXxh32(content, "content checksum");
   const frames = (details["frames"] as number | undefined) ?? 0;
   if (frames === 0) {
     details["blockSize"] = header.blockSize;
@@ -371,7 +356,7 @@ function readFrame(data: Uint8Array, start: number, out: Output, details: Detail
     details["checksum"] = header.contentChecksum;
   }
   details["frames"] = frames + 1;
-  return offset;
+  return reader.pos;
 }
 
 /**
@@ -383,11 +368,13 @@ function readFrame(data: Uint8Array, start: number, out: Output, details: Detail
  */
 function decodeFrames(data: Uint8Array, out: Output): Details {
   const details: Details = {};
+  const reader = new BlockReader(data, out);
   let offset = 0;
   while (offset + 4 <= data.length) {
     const magic = u32le(data, offset);
     if (magic === FRAME_MAGIC) {
-      offset = readFrame(data, offset + 4, out, details);
+      reader.pos = offset + 4;
+      offset = readFrame(reader, details);
     } else if ((magic & 0xfffffff0) === 0x184d2a50) {
       if (offset + 8 > data.length) throw out.fail("unexpected end of data");
       offset += 8 + u32le(data, offset + 4);
@@ -427,6 +414,7 @@ function endsLegacy(word: number): boolean {
 function decodeLegacy(data: Uint8Array, out: Output): Details {
   if (data.length < 4 || u32le(data, 0) !== LEGACY_MAGIC)
     throw out.fail("not a legacy LZ4 frame", 0);
+  const reader = new BlockReader(data, out);
   let offset = 4;
   let blocks = 0;
   while (offset + 4 <= data.length) {
@@ -438,8 +426,9 @@ function decodeLegacy(data: Uint8Array, out: Output): Details {
     if (endsLegacy(size)) break;
     offset += 4;
     if (offset + size > data.length) throw out.fail("unexpected end of data");
-    decodeBlock(data, offset, offset + size, out, out.length);
-    offset += size;
+    reader.pos = offset;
+    reader.decodeBlock(offset + size, out.length);
+    offset = reader.pos;
     blocks++;
   }
   const details: Details = { blocks };

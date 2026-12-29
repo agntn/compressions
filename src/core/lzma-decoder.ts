@@ -145,6 +145,18 @@ export class LzmaModel {
   }
 }
 
+/** Input and output limits for one LZMA stream or chunk. */
+interface LzmaDecodeOptions {
+  model: LzmaModel;
+  start: number;
+  end: number;
+  /** Bytes to decode, or -1 for a stream of unknown size. */
+  size: number;
+  /** Matches cannot reach before this output offset. */
+  dictionaryStart: number;
+  allowMarker: boolean;
+}
+
 /** Range decoder over a slice of the input. */
 class RangeDecoder {
   range = 0xffffffff;
@@ -153,14 +165,19 @@ class RangeDecoder {
   readonly data: Uint8Array;
   readonly end: number;
   readonly out: Output;
+  readonly model: LzmaModel;
+  readonly target: number;
+  readonly dictionaryStart: number;
 
   /**
    * @param data - The input.
-   * @param start - First byte of the range coded data.
-   * @param end - Offset after its last byte.
-   * @param out - The output, for errors.
+   * @param out - Receives the decoded bytes.
+   * @param options - The model and the limits of this stream or chunk.
    */
-  constructor(data: Uint8Array, start: number, end: number, out: Output) {
+  constructor(data: Uint8Array, out: Output, options: Readonly<LzmaDecodeOptions>) {
+    const { start, end, size } = options;
+    this.model = options.model;
+    this.dictionaryStart = options.dictionaryStart;
     this.data = data;
     this.end = end;
     this.out = out;
@@ -174,6 +191,7 @@ class RangeDecoder {
       0;
     this.pos = start + 5;
     if (this.code === this.range) throw out.fail("corrupted range coder state", start);
+    this.target = size < 0 ? Number.POSITIVE_INFINITY : out.length + size;
   }
 
   /** Loads a byte when the range gets small. */
@@ -325,11 +343,10 @@ const SHORT_REP = 0;
  * Decodes a literal, matched against the byte at rep0 after a match.
  *
  * @param rc - The range decoder.
- * @param model - The model.
- * @param out - Receives the byte.
  * @param position - Position since the dictionary start.
  */
-function decodeLiteral(rc: RangeDecoder, model: LzmaModel, out: Output, position: number): void {
+function decodeLiteral(rc: RangeDecoder, position: number): void {
+  const { model, out } = rc;
   const previous = position > 0 ? out.bytes[out.length - 1]! : 0;
   const base =
     0x300 * (((position & ((1 << model.lp) - 1)) << model.lc) + (previous >>> (8 - model.lc)));
@@ -412,49 +429,32 @@ function decodeMatch(rc: RangeDecoder, model: LzmaModel, posState: number): numb
 }
 
 /**
- * Decodes LZMA symbols into `out` until `size` bytes came out (when known) or an end marker.
+ * Decodes LZMA symbols until the stated output size or an end marker.
  *
- * @param model - The model, carried over between LZMA2 chunks.
  * @param data - The input.
- * @param start - First byte of the range coded data.
- * @param end - Offset after its last byte.
  * @param out - Receives the bytes.
- * @param size - Bytes to decode; -1 when only an end marker ends the stream.
- * @param dictionaryStart - Output offset before which no match may reach.
- * @param allowMarker - Whether an end marker may come before `size` bytes.
+ * @param options - The model, byte limits and end marker policy.
  * @returns {LzmaRun} Where it stopped.
  */
 export function decodeLzma(
-  model: LzmaModel,
   data: Uint8Array,
-  start: number,
-  end: number,
   out: Output,
-  size: number,
-  dictionaryStart: number,
-  allowMarker: boolean,
+  options: Readonly<LzmaDecodeOptions>,
 ): LzmaRun {
-  const rc = new RangeDecoder(data, start, end, out);
-  const target = size < 0 ? Number.POSITIVE_INFINITY : out.length + size;
+  const rc = new RangeDecoder(data, out, options);
+  const { model, dictionaryStart, target } = rc;
   const posMask = (1 << model.pb) - 1;
   while (out.length < target) {
     const position = out.length - dictionaryStart;
     const posState = position & posMask;
     if (rc.bit(model.isMatch, (model.state << 4) + posState) === 0) {
-      decodeLiteral(rc, model, out, position);
+      decodeLiteral(rc, position);
       continue;
     }
     const isRep = rc.bit(model.isRep, model.state) !== 0;
     const length = isRep ? decodeRep(rc, model, posState) : decodeMatch(rc, model, posState);
-    if (length === END_MARKER - 1) return endAtMarker(rc, out, allowMarker);
-    copyMatch(
-      model,
-      out,
-      position,
-      length === SHORT_REP - 1 ? 1 : length + MATCH_MIN,
-      target,
-      rc.pos,
-    );
+    if (length === END_MARKER - 1) return endAtMarker(rc, options.allowMarker);
+    copyMatch(rc, length === SHORT_REP - 1 ? 1 : length + MATCH_MIN);
   }
   if (!rc.finished()) throw out.fail("range coder did not end clean", rc.pos);
   return { end: rc.pos, marker: false };
@@ -463,22 +463,12 @@ export function decodeLzma(
 /**
  * Copies a match from rep0, refusing one that reaches before the start or past the size.
  *
- * @param model - The model, with the match distance in rep0.
- * @param out - The output.
- * @param position - Position since the dictionary start.
+ * @param rc - The decoder with the match distance in rep0.
  * @param count - Bytes to copy.
- * @param target - Output length the stream stops at.
- * @param at - Input offset, for errors.
  */
-function copyMatch(
-  model: LzmaModel,
-  out: Output,
-  position: number,
-  count: number,
-  target: number,
-  at: number,
-): void {
-  if (model.rep0 >= position)
+function copyMatch(rc: RangeDecoder, count: number): void {
+  const { model, out, dictionaryStart, target, pos: at } = rc;
+  if (model.rep0 >= out.length - dictionaryStart)
     throw out.fail(`distance ${model.rep0 + 1} reaches before the start`, at);
   if (count > target - out.length) throw out.fail("match runs past the stated size", at);
   out.copy(model.rep0 + 1, count);
@@ -488,11 +478,11 @@ function copyMatch(
  * Ends a decode at an end marker, when one may come there.
  *
  * @param rc - The range decoder.
- * @param out - The output, for errors.
  * @param allowMarker - Whether a marker may end this stream.
  * @returns {LzmaRun} Where it stopped.
  */
-function endAtMarker(rc: RangeDecoder, out: Output, allowMarker: boolean): LzmaRun {
+function endAtMarker(rc: RangeDecoder, allowMarker: boolean): LzmaRun {
+  const { out } = rc;
   if (!allowMarker) throw out.fail("end marker where none may be", rc.pos);
   if (!rc.finished()) throw out.fail("data after the end marker", rc.pos);
   return { end: rc.pos, marker: true };

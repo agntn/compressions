@@ -167,17 +167,24 @@ interface Outcome {
   limited?: boolean;
 }
 
+interface ProbeInput {
+  readonly bytes: Uint8Array;
+  readonly limit: number;
+}
+
 /**
  * Decompresses with one probe: nothing for another container, the prefix for one too big.
  *
  * @param probe - The container.
- * @param bytes - The input.
- * @param limit - Most bytes to write.
+ * @param input - The bytes and the output limit.
  * @returns {Outcome | undefined} What came out, cut at the limit when it got that far.
  */
-function tryProbe(probe: Readonly<Probe>, bytes: Uint8Array, limit: number): Outcome | undefined {
+function tryProbe(probe: Readonly<Probe>, input: ProbeInput): Outcome | undefined {
   try {
-    return create(probe.format).decompress(bytes, { container: probe.container, limit });
+    return create(probe.format).decompress(input.bytes, {
+      container: probe.container,
+      limit: input.limit,
+    });
   } catch (error) {
     if (error instanceof LimitError) return { bytes: error.partial, details: {}, limited: true };
     if (error instanceof DecompressError) return undefined;
@@ -203,18 +210,16 @@ function confirmed(fit: Fit, checksum: boolean, cleanText: boolean): boolean {
  * Scores what one probe gave back. A cut stream earns nothing for a checksum or its last byte.
  *
  * @param probe - The container.
- * @param fit - How its start fit.
  * @param result - What came out.
- * @param input - The input length and the limit.
+ * @param stream - How the header fit, how much went in and what was left over.
  * @returns {CompressionCandidate} The candidate.
  */
 function scored(
   probe: Readonly<Probe>,
-  fit: Fit,
   result: Readonly<Outcome>,
-  input: Readonly<{ length: number; limit: number; trailing: number }>,
+  stream: Readonly<{ fit: Fit; length: number; limit: number; trailing: number }>,
 ): CompressionCandidate {
-  const { length, limit, trailing } = input;
+  const { fit, length, limit, trailing } = stream;
   const limited = result.limited === true;
   const checksum = probe.checksum && !limited;
   const whole = !limited && trailing === 0;
@@ -247,21 +252,16 @@ function scored(
  * Tries one probe. Raw deflate and brotli need bytes back, to the last byte or to the limit.
  *
  * @param probe - The container.
- * @param fit - How its start fit.
- * @param bytes - The input.
- * @param limit - Most bytes to write.
- * @returns {CompressionCandidate | undefined} The candidate, or nothing when decoding failed.
+ * @param input - The bytes and the output limit.
+ * @returns {CompressionCandidate | undefined} The candidate, or nothing if the header or stream didn't fit.
  */
-function attempt(
-  probe: Readonly<Probe>,
-  fit: Fit,
-  bytes: Uint8Array,
-  limit: number,
-): CompressionCandidate | undefined {
-  const result = tryProbe(probe, bytes, limit);
+function attempt(probe: Readonly<Probe>, input: ProbeInput): CompressionCandidate | undefined {
+  const fit = probe.fit(input.bytes);
+  if (!fit) return undefined;
+  const result = tryProbe(probe, input);
   const trailing = Number(result?.details["trailing"] ?? 0);
   if (!result || (fit === "none" && (result.bytes.length === 0 || trailing > 0))) return undefined;
-  return scored(probe, fit, result, { length: bytes.length, limit, trailing });
+  return scored(probe, result, { fit, length: input.bytes.length, limit: input.limit, trailing });
 }
 
 /**
@@ -277,15 +277,15 @@ export function identify(
   data: Uint8Array,
   options?: Readonly<IdentifyOptions>,
 ): CompressionCandidate[] {
-  const bytes = compressedBytes(data);
-  const limit = limitOption(options?.limit ?? DEFAULT_LIMIT);
+  const input = {
+    bytes: compressedBytes(data),
+    limit: limitOption(options?.limit ?? DEFAULT_LIMIT),
+  };
   const known = new Set(formats());
   const candidates: CompressionCandidate[] = [];
   for (const probe of PROBES) {
     if (!known.has(probe.format)) continue;
-    const fit = probe.fit(bytes);
-    if (!fit) continue;
-    const candidate = attempt(probe, fit, bytes, limit);
+    const candidate = attempt(probe, input);
     if (candidate) candidates.push(candidate);
   }
   return candidates.sort((a, b) => b.confidence - a.confidence);

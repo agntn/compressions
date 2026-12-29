@@ -83,7 +83,14 @@ function decodeAlone(data: Uint8Array, out: Output): Details {
   }
   const model = new LzmaModel();
   model.reset(properties);
-  const run = decodeLzma(model, data, 13, data.length, out, size, 0, size < 0);
+  const run = decodeLzma(data, out, {
+    model,
+    start: 13,
+    end: data.length,
+    size,
+    dictionaryStart: 0,
+    allowMarker: size < 0,
+  });
   const details: Details = {
     properties: `lc=${properties.lc} lp=${properties.lp} pb=${properties.pb}`,
     dictionary,
@@ -101,7 +108,7 @@ function decodeAlone(data: Uint8Array, out: Output): Details {
  */
 function encoderFor(input: Uint8Array, level: number): LzmaEncoder {
   const [chain, nice] = SEARCH[level]!;
-  return new LzmaEncoder(input, DICTIONARY_SIZES[level]!, chain, nice);
+  return new LzmaEncoder(input, { dictionarySize: DICTIONARY_SIZES[level]!, chain, nice });
 }
 
 /**
@@ -113,7 +120,7 @@ function encoderFor(input: Uint8Array, level: number): LzmaEncoder {
  */
 function encodeAlone(input: Uint8Array, level: number): Uint8Array {
   const rc = new RangeEncoder(input.length / 2 + 64);
-  encoderFor(input, level).encode(rc, 0, input.length, 0);
+  encoderFor(input, level).encode({ rc, from: 0, to: input.length, floor: 0 });
   const size = input.length;
   const header = [
     0x5d,
@@ -189,7 +196,7 @@ export const lzma: Compression = defineCompression({
     if (options.container === "xz") {
       const level = levelOf(options);
       const check = (options["check"] as XzCheck | undefined) ?? "crc64";
-      return encodeXz(bytes, encoderFor(bytes, level), DICTIONARY_SIZES[level]!, check);
+      return encodeXz(bytes, encoderFor(bytes, level), { check });
     }
     if (options["check"] !== undefined)
       throw new InvalidOptionError("check", options["check"], "only xz takes it");
