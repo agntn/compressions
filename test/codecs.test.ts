@@ -435,6 +435,53 @@ describe("broken streams", () => {
     }
   });
 
+  /** XZ Utils 5.8.5, with `--delta` or `--x86` before `--lzma2`. */
+  const delta = Uint8Array.fromBase64(
+    "/Td6WFoAAATm1rRGBMEHAwMBACEBFgAAAAAAAEijNDYBAAJhAQEAACd2JxpKCdgsAAEjA/CTJgcftvN9AQAAAAAEWVo=",
+  );
+  const x86 = Uint8Array.fromBase64(
+    "/Td6WFoAAATm1rRGBMELBwQAIQEWAAAAAAAAADcVcDkBAAboBgAAABERAADWg+PXJBW8/wABJwftkidkH7bzfQEAAAAABFla",
+  );
+
+  it.for([
+    ["Delta", delta, "616263"],
+    ["x86", x86, "e8010000001111"],
+    ["x86 in a second stream", new Uint8Array([...delta, ...x86]), "616263e8010000001111"],
+  ] as const)("undoes %s at every XZ output limit", ([, packed, hex]) => {
+    const input = Uint8Array.fromHex(hex);
+    for (let limit = 0; limit < input.length; limit++) {
+      const options = { container: "xz", limit };
+      const partial = input.subarray(0, limit);
+      expect(lzma.decompress(packed, { ...options, partial: true })).toEqual({
+        bytes: partial,
+        details: { error: `lzma: output passes the limit of ${limit} bytes` },
+      });
+      expect(() => lzma.decompress(packed, options)).toThrow(
+        expect.objectContaining({ name: "LimitError", limit, partial }),
+      );
+    }
+    expect(lzma.decompress(packed, { container: "xz", limit: input.length }).bytes).toEqual(input);
+  });
+
+  it("undoes Delta before reporting a bad LZMA2 chunk", () => {
+    const damaged = delta.slice();
+    damaged[38] = 3;
+    expect(() => lzma.decompress(damaged, { container: "xz" })).toThrow(
+      expect.objectContaining({ offset: 38, partial: new TextEncoder().encode("abc") }),
+    );
+  });
+
+  it("keeps only earlier streams when the next XZ filter has invalid properties", () => {
+    const invalid = delta.slice();
+    invalid[16] = 4;
+    invalid.set(crc32(invalid.subarray(12, 28)).toReversed(), 28);
+    const packed = new Uint8Array([...delta, ...invalid]);
+    expect(lzma.decompress(packed, { container: "xz", partial: true })).toEqual({
+      bytes: new TextEncoder().encode("abc"),
+      details: { error: "lzma: filter 0x4 properties out of range" },
+    });
+  });
+
   it("names what it does not support", () => {
     const dictionary = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x01, 0x58, 7, 1, 0, 0, 0]);
     expect(() => zstd.decompress(dictionary)).toThrow(UnsupportedError);

@@ -4,8 +4,8 @@
  */
 import { crc32, crc64 } from "@agntn/hashes/crc";
 import { sha256 } from "@agntn/hashes/sha2";
-import { concat, equalBytes, type Output } from "./bytes.ts";
-import { ChecksumError, UnsupportedError } from "./errors.ts";
+import { concat, equalBytes, Output } from "./bytes.ts";
+import { ChecksumError, DecompressError, LimitError, UnsupportedError } from "./errors.ts";
 import type { LzmaEncoder } from "./lzma-encoder.ts";
 import { decodeLzma2, encodeLzma2, lzma2DictionaryByte } from "./lzma2.ts";
 import type { Details } from "./types.ts";
@@ -292,8 +292,12 @@ function readFilter(offset: number, last: boolean, fields: Readonly<Fields>): [F
   const problem = unsupportedFilter(id, last);
   if (problem) throw new UnsupportedError("lzma", problem, { offset, partial: out.take() });
   const properties = data.subarray(from, from + length);
-  if (last && (length !== 1 || properties[0]! > 40))
-    throw out.fail("LZMA2 filter properties out of range", from);
+  if (last) {
+    if (length !== 1 || properties[0]! > 40)
+      throw out.fail("LZMA2 filter properties out of range", from);
+  } else if (id === DELTA ? length !== 1 : length !== 0 && length !== 4) {
+    throw out.fail(`filter 0x${id.toString(16)} properties out of range`);
+  }
   return [{ id, properties }, from + length];
 }
 
@@ -340,18 +344,12 @@ function readBlockHeader(input: Readonly<XzInput>, start: number): BlockHeader {
  *
  * @param block - The block's output, changed in place.
  * @param filters - The filters before LZMA2.
- * @param out - The output, for errors.
  */
-function undoFilters(
-  block: Uint8Array,
-  filters: ReadonlyArray<Readonly<Filter>>,
-  out: Output,
-): void {
-  for (const { id, properties } of filters.toReversed()) {
-    if (id === DELTA && properties.length === 1) undoDelta(block, properties[0]! + 1);
-    else if (id === X86 && (properties.length === 0 || properties.length === 4))
-      undoX86(block, properties.length === 4 ? u32le(properties, 0) : 0);
-    else throw out.fail(`filter 0x${id.toString(16)} properties out of range`);
+function undoFilters(block: Uint8Array, filters: ReadonlyArray<Readonly<Filter>>): void {
+  for (let i = filters.length - 1; i >= 0; i--) {
+    const { id, properties } = filters[i]!;
+    if (id === DELTA) undoDelta(block, properties[0]! + 1);
+    else undoX86(block, properties.length === 4 ? u32le(properties, 0) : 0);
   }
 }
 
@@ -388,6 +386,54 @@ function readBlockData(input: Readonly<XzInput>, header: Readonly<BlockHeader>):
     throw out.fail("xz block uncompressed size does not match", end);
   }
   return end;
+}
+
+/**
+ * An x86 call can straddle the limit by four bytes.
+ *
+ * @param out - The file's output.
+ * @param header - The block header.
+ * @returns {Output} The same buffer with room for each x86 pass.
+ */
+function blockOutput(out: Output, header: Readonly<BlockHeader>): Output {
+  let limit = out.limit;
+  for (const filter of header.filters) {
+    if (filter.id === X86) limit += 4;
+  }
+  if (limit === out.limit) return out;
+  const block = new Output(out.format, limit);
+  block.bytes = out.bytes;
+  block.length = out.length;
+  return block;
+}
+
+/**
+ * Partial reads need the same filters as complete blocks.
+ *
+ * @param input - The xz file and its output.
+ * @param header - The block header.
+ * @returns {number} Offset after the compressed data.
+ */
+function decodeBlock(input: Readonly<XzInput>, header: Readonly<BlockHeader>): number {
+  const { data, out } = input;
+  if (!header.filters.length) return readBlockData(input, header);
+  const from = out.length;
+  const block = blockOutput(out, header);
+  let result: number | DecompressError;
+  try {
+    result = readBlockData({ data, out: block }, header);
+  } catch (error) {
+    if (!(error instanceof DecompressError)) throw error;
+    result = error;
+  }
+  const bytes = typeof result === "number" ? block.bytes : result.partial;
+  undoFilters(bytes.subarray(from, block.length), header.filters);
+  if (block.length > out.limit)
+    throw new LimitError(out.format, out.limit, { partial: bytes.slice(0, out.limit) });
+  if (typeof result !== "number") throw result;
+  out.bytes = block.bytes;
+  out.length = block.length;
+  return result;
 }
 
 /** Header flags and observed block sizes for one stream. */
@@ -430,9 +476,8 @@ function readBlock(stream: Readonly<XzStream>, start: number): [number, number, 
   const { data, out, check } = stream;
   const header = readBlockHeader(stream, start);
   const from = out.length;
-  const dataEnd = readBlockData(stream, header);
+  const dataEnd = decodeBlock(stream, header);
   const block = out.bytes.subarray(from, out.length);
-  undoFilters(block, header.filters, out);
   const padded = dataEnd + ((4 - ((dataEnd - start) % 4)) % 4);
   if (data.subarray(dataEnd, padded).some(Boolean))
     throw out.fail("xz block padding is not zero", dataEnd);
