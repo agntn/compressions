@@ -20,6 +20,15 @@ const MATCH_MAX = 273;
 const HASH_BITS = 16;
 const HASH_SIZE = 1 << HASH_BITS;
 
+/** A bit tree's start in its probability table and its depth. */
+interface BitTree {
+  offset: number;
+  bits: number;
+}
+
+const HIGH_LENGTH_TREE = { offset: 0, bits: 8 };
+const ALIGN_TREE = { offset: 0, bits: ALIGN_BITS };
+
 /** Range encoder writing into a growing buffer. */
 export class RangeEncoder {
   bytes: Uint8Array;
@@ -110,11 +119,11 @@ export class RangeEncoder {
    * Encodes a bit tree, highest bit first.
    *
    * @param probabilities - The table.
-   * @param offset - Where the tree starts.
-   * @param bits - Levels.
    * @param value - The value.
+   * @param tree - Tree offset and depth.
    */
-  tree(probabilities: Uint16Array, offset: number, bits: number, value: number): void {
+  tree(probabilities: Uint16Array, value: number, tree: Readonly<BitTree>): void {
+    const { offset, bits } = tree;
     let m = 1;
     for (let i = bits - 1; i >= 0; i--) {
       const bit = (value >>> i) & 1;
@@ -127,11 +136,11 @@ export class RangeEncoder {
    * Encodes a bit tree, lowest bit first.
    *
    * @param probabilities - The table.
-   * @param offset - Where the tree starts.
-   * @param bits - Levels.
    * @param value - The value.
+   * @param tree - Tree offset and depth.
    */
-  reverseTree(probabilities: Uint16Array, offset: number, bits: number, value: number): void {
+  reverseTree(probabilities: Uint16Array, value: number, tree: Readonly<BitTree>): void {
+    const { offset, bits } = tree;
     let m = 1;
     for (let i = 0; i < bits; i++) {
       const bit = (value >>> i) & 1;
@@ -172,26 +181,57 @@ function positionSlot(distance: number): number {
   return (bits << 1) | ((distance >>> (bits - 1)) & 1);
 }
 
+/** Dictionary size, hash chain depth and length that ends a search early. */
+interface SearchOptions {
+  dictionarySize: number;
+  chain: number;
+  nice: number;
+}
+
+/** One range encoder and the input bounds it may use. */
+interface EncodeChunk {
+  rc: RangeEncoder;
+  from: number;
+  to: number;
+  /** Earliest position a match may reach. */
+  floor: number;
+  /** Stop when the pending output reaches this many bytes. */
+  budget?: number;
+}
+
+interface Match {
+  length: number;
+  /** Distance minus one. */
+  distance: number;
+}
+
+interface RepMatch {
+  length: number;
+  index: number;
+}
+
 /** An LZMA encoder over one input, kept across LZMA2 chunks. */
 export class LzmaEncoder {
   readonly model = new LzmaModel();
   private readonly input: Uint8Array;
-  private readonly dictionarySize: number;
+  readonly dictionarySize: number;
   private readonly head = new Int32Array(HASH_SIZE).fill(-1);
   private readonly previous: Int32Array;
   private readonly windowMask: number;
   private readonly chain: number;
   private readonly nice: number;
+  private readonly lengthTree = { offset: 0, bits: 3 };
+  private readonly slotTree = { offset: 0, bits: 6 };
+  private readonly specialTree = { offset: 0, bits: 0 };
   /** Next position not yet in the hash chains. */
   private inserted = 0;
 
   /**
    * @param input - All the input; matches may reach back into any part already encoded.
-   * @param dictionarySize - Farthest a match may reach.
-   * @param chain - Hash chain steps per search.
-   * @param nice - Match length that ends a search early.
+   * @param options - Dictionary and match search limits.
    */
-  constructor(input: Uint8Array, dictionarySize: number, chain: number, nice: number) {
+  constructor(input: Uint8Array, options: Readonly<SearchOptions>) {
+    const { dictionarySize, chain, nice } = options;
     this.input = input;
     this.dictionarySize = dictionarySize;
     this.chain = chain;
@@ -253,16 +293,15 @@ export class LzmaEncoder {
    * @param pos - Where the match would start.
    * @param limit - Longest match allowed.
    * @param floor - Earliest position a match may start at.
-   * @returns {[number, number]} Length and distance minus 1, or length 0.
+   * @returns {Match} The best match, with length zero if none was found.
    */
-  private longest(pos: number, limit: number, floor: number): [number, number] {
-    if (limit < 3 || pos + 3 > this.input.length) return [0, 0];
+  private longest(pos: number, limit: number, floor: number): Match {
+    if (limit < 3 || pos + 3 > this.input.length) return { length: 0, distance: 0 };
     const stop = Math.max(floor, pos - this.dictionarySize, pos - this.windowMask);
     const enough = Math.min(this.nice, limit);
     let best = 0;
     let distance = 0;
     let candidate = this.head[this.hash(pos)]!;
-    // Every chain entry is an earlier position: `insertUntil` runs to `pos` first.
     for (let steps = this.chain; candidate >= stop && steps > 0; steps--) {
       const length =
         this.input[candidate + best] === this.input[pos + best]
@@ -276,7 +315,7 @@ export class LzmaEncoder {
       const next = this.previous[candidate & this.windowMask]!;
       candidate = next < candidate ? next : -1;
     }
-    return [best, distance];
+    return { length: best, distance };
   }
 
   /**
@@ -285,9 +324,9 @@ export class LzmaEncoder {
    * @param pos - Where the match would start.
    * @param limit - Longest match allowed.
    * @param reach - How far back the dictionary goes from `pos`.
-   * @returns {[number, number]} Length and which rep, or length 0.
+   * @returns {RepMatch} The best rep, with length zero if none was found.
    */
-  private bestRep(pos: number, limit: number, reach: number): [number, number] {
+  private bestRep(pos: number, limit: number, reach: number): RepMatch {
     const { model } = this;
     const reps = [model.rep0, model.rep1, model.rep2, model.rep3];
     let best = 0;
@@ -299,91 +338,79 @@ export class LzmaEncoder {
         index = i;
       }
     }
-    return [best, index];
+    return { length: best, index };
   }
 
   /**
-   * Encodes the bytes from `from` to `to`, matches reaching no further back than `floor`.
+   * Stops at the chunk boundary or the output budget.
    *
-   * @param rc - The range encoder of this chunk.
-   * @param from - First position.
-   * @param to - Position after the last.
-   * @param floor - Where the dictionary starts.
-   * @param budget - Stop once the coder would hold this many bytes, for LZMA2's 64 KiB chunks.
+   * @param chunk - The range encoder and chunk limits.
    * @returns {number} The position after the last byte encoded.
    */
-  encode(rc: RangeEncoder, from: number, to: number, floor: number, budget = Infinity): number {
+  encode(chunk: Readonly<EncodeChunk>): number {
+    const { rc, from, to, budget = Infinity } = chunk;
     let pos = from;
-    while (pos < to && rc.pending() < budget) pos = this.step(rc, pos, to, floor);
+    while (pos < to && rc.pending() < budget) pos = this.step(pos, chunk);
     return pos;
   }
 
   /**
-   * Encodes the next symbol at `pos`: a rep match, a match, a short rep or a literal.
+   * Encodes a rep match, a match, a short rep or a literal.
    *
-   * @param rc - The range encoder.
    * @param pos - The position.
-   * @param to - Position after the last to encode.
-   * @param floor - Where the dictionary starts.
+   * @param chunk - The range encoder and chunk limits.
    * @returns {number} The position after the symbol.
    */
-  private step(rc: RangeEncoder, pos: number, to: number, floor: number): number {
+  private step(pos: number, chunk: Readonly<EncodeChunk>): number {
+    const { rc, to, floor } = chunk;
     const limit = Math.min(MATCH_MAX, to - pos);
-    const [repLength, repIndex] = this.bestRep(pos, limit, pos - floor);
+    const rep = this.bestRep(pos, limit, pos - floor);
     this.insertUntil(pos);
-    const [mainLength, mainDistance] = this.longest(pos, limit, floor);
+    const match = this.longest(pos, limit, floor);
     this.insertUntil(pos + 1);
-    if (repLength >= MATCH_MIN && repLength + 1 >= mainLength) {
-      this.encodeRep(rc, pos, repIndex, repLength);
-      this.insertUntil(pos + repLength);
-      return pos + repLength;
+    if (rep.length >= MATCH_MIN && rep.length + 1 >= match.length) {
+      this.encodeRep(pos, rep, chunk);
+      this.insertUntil(pos + rep.length);
+      return pos + rep.length;
     }
-    if (this.worthMatch(pos, mainLength, mainDistance, to, floor)) {
-      this.encodeMatch(rc, pos, mainDistance, mainLength);
-      this.insertUntil(pos + mainLength);
-      return pos + mainLength;
+    if (this.worthMatch(pos, match, chunk)) {
+      this.encodeMatch(pos, match, chunk);
+      this.insertUntil(pos + match.length);
+      return pos + match.length;
     }
     const reach = pos - floor;
     const short =
-      mainLength < 2 &&
+      match.length < 2 &&
       reach > this.model.rep0 &&
       this.input[pos] === this.input[pos - this.model.rep0 - 1];
     if (short) this.encodeShortRep(rc, pos);
-    else this.encodeLiteral(rc, pos, floor);
+    else this.encodeLiteral(pos, chunk);
     return pos + 1;
   }
 
   /**
-   * Whether to take the match at `pos` now: long enough, near enough for length 2, and not
-   * beaten by more than one byte at the next position.
+   * Waiting one byte must save at least two.
    *
    * @param pos - The position.
-   * @param length - The match length.
-   * @param distance - Its distance minus 1.
-   * @param to - Position after the last to encode.
-   * @param floor - Where the dictionary starts.
-   * @returns {boolean} Whether to take it.
+   * @param match - The current candidate.
+   * @param chunk - The bounds for the next search.
+   * @returns {boolean} Whether to take the match.
    */
-  private worthMatch(
-    pos: number,
-    length: number,
-    distance: number,
-    to: number,
-    floor: number,
-  ): boolean {
+  private worthMatch(pos: number, match: Readonly<Match>, chunk: Readonly<EncodeChunk>): boolean {
+    const { length, distance } = match;
     if (length < 2 || (length === 2 && distance >= 128)) return false;
-    const [next] = this.longest(pos + 1, Math.min(MATCH_MAX, to - pos - 1), floor);
-    return next <= length + 1;
+    const next = this.longest(pos + 1, Math.min(MATCH_MAX, chunk.to - pos - 1), chunk.floor);
+    return next.length <= length + 1;
   }
 
   /**
    * Encodes the byte at `pos` as a literal.
    *
-   * @param rc - The range encoder.
    * @param pos - Its position.
-   * @param floor - Where the dictionary starts, for the context.
+   * @param chunk - The range encoder and dictionary start.
    */
-  private encodeLiteral(rc: RangeEncoder, pos: number, floor: number): void {
+  private encodeLiteral(pos: number, chunk: Readonly<EncodeChunk>): void {
+    const { rc, floor } = chunk;
     const { input, model } = this;
     const position = pos - floor;
     const posState = position & ((1 << model.pb) - 1);
@@ -418,53 +445,62 @@ export class LzmaEncoder {
   /**
    * Encodes a match or rep length.
    *
-   * @param rc - The range encoder.
-   * @param rep - Whether it is a rep length.
-   * @param length - The length, 2 to 273.
    * @param posState - Low bits of the position.
+   * @param match - The match or rep whose length to encode.
+   * @param chunk - The active chunk.
    */
-  private encodeLength(rc: RangeEncoder, rep: boolean, length: number, posState: number): void {
-    const probabilities = rep ? this.model.repLength : this.model.length;
-    const value = length - MATCH_MIN;
+  private encodeLength(
+    posState: number,
+    match: Readonly<Match | RepMatch>,
+    chunk: Readonly<EncodeChunk>,
+  ): void {
+    const { rc } = chunk;
+    const probabilities = "index" in match ? this.model.repLength : this.model.length;
+    const value = match.length - MATCH_MIN;
+    this.lengthTree.offset = posState << 3;
     if (value < 8) {
       rc.bit(probabilities.choice, 0, 0);
-      rc.tree(probabilities.low, posState << 3, 3, value);
+      rc.tree(probabilities.low, value, this.lengthTree);
     } else if (value < 16) {
       rc.bit(probabilities.choice, 0, 1);
       rc.bit(probabilities.choice, 1, 0);
-      rc.tree(probabilities.mid, posState << 3, 3, value - 8);
+      rc.tree(probabilities.mid, value - 8, this.lengthTree);
     } else {
       rc.bit(probabilities.choice, 0, 1);
       rc.bit(probabilities.choice, 1, 1);
-      rc.tree(probabilities.high, 0, 8, value - 16);
+      rc.tree(probabilities.high, value - 16, HIGH_LENGTH_TREE);
     }
   }
 
   /**
    * Encodes a match with a new distance.
    *
-   * @param rc - The range encoder.
    * @param pos - Its position.
-   * @param distance - Distance minus 1.
-   * @param length - Its length.
+   * @param match - The length and distance.
+   * @param chunk - The active chunk.
    */
-  private encodeMatch(rc: RangeEncoder, pos: number, distance: number, length: number): void {
+  private encodeMatch(pos: number, match: Readonly<Match>, chunk: Readonly<EncodeChunk>): void {
+    const { rc } = chunk;
+    const { distance, length } = match;
     const { model } = this;
     const posState = pos & ((1 << model.pb) - 1);
     rc.bit(model.isMatch, (model.state << 4) + posState, 1);
     rc.bit(model.isRep, model.state, 0);
-    this.encodeLength(rc, false, length, posState);
+    this.encodeLength(posState, match, chunk);
     const slot = positionSlot(distance);
-    rc.tree(model.posSlot, Math.min(length - MATCH_MIN, 3) << 6, 6, slot);
+    this.slotTree.offset = Math.min(length - MATCH_MIN, 3) << 6;
+    rc.tree(model.posSlot, slot, this.slotTree);
     if (slot >= 4) {
       const footer = (slot >>> 1) - 1;
       const base = (2 | (slot & 1)) << footer;
       const reduced = distance - base;
       if (slot < END_POS_MODEL) {
-        rc.reverseTree(model.posSpecial, base - slot, footer, reduced);
+        this.specialTree.offset = base - slot;
+        this.specialTree.bits = footer;
+        rc.reverseTree(model.posSpecial, reduced, this.specialTree);
       } else {
         rc.direct(reduced >>> ALIGN_BITS, footer - ALIGN_BITS);
-        rc.reverseTree(model.align, 0, ALIGN_BITS, reduced & ((1 << ALIGN_BITS) - 1));
+        rc.reverseTree(model.align, reduced & ((1 << ALIGN_BITS) - 1), ALIGN_TREE);
       }
     }
     model.rep3 = model.rep2;
@@ -477,12 +513,13 @@ export class LzmaEncoder {
   /**
    * Encodes a match at one of the four last distances.
    *
-   * @param rc - The range encoder.
    * @param pos - Its position.
-   * @param index - Which rep, 0 to 3.
-   * @param length - Its length.
+   * @param rep - The length and rep index.
+   * @param chunk - The active chunk.
    */
-  private encodeRep(rc: RangeEncoder, pos: number, index: number, length: number): void {
+  private encodeRep(pos: number, rep: Readonly<RepMatch>, chunk: Readonly<EncodeChunk>): void {
+    const { rc } = chunk;
+    const { index } = rep;
     const { model } = this;
     const posState = pos & ((1 << model.pb) - 1);
     rc.bit(model.isMatch, (model.state << 4) + posState, 1);
@@ -505,7 +542,7 @@ export class LzmaEncoder {
         model.rep0 = distance;
       }
     }
-    this.encodeLength(rc, true, length, posState);
+    this.encodeLength(posState, rep, chunk);
     model.state = nextAfterRep(model.state);
   }
 

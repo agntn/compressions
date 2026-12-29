@@ -3,11 +3,7 @@ import oxfmt from "@agntn/ox/oxfmt";
 import oxlint from "@agntn/ox/oxlint";
 import { defineConfig } from "vite-plus";
 
-const readonlyParams = oxlint.rules?.["typescript/prefer-readonly-parameter-types"];
-if (!Array.isArray(readonlyParams)) {
-  throw new TypeError("@agntn/ox no longer configures typescript/prefer-readonly-parameter-types");
-}
-const [severity, options] = readonlyParams;
+const [severity, options] = oxlint.rules["typescript/prefer-readonly-parameter-types"];
 
 const { compilerOptions } = JSON.parse(
   readFileSync(new URL("tsconfig.json", import.meta.url), "utf8"),
@@ -35,9 +31,7 @@ export default defineConfig({
         {
           ...options,
           allow: [
-            ...(options?.allow ?? []),
-            /* TypedArrays have no readonly form in the TS lib, and codecs write output into them. */
-            { from: "lib", name: ["Uint8Array", "Uint16Array", "Uint32Array", "Int32Array"] },
+            ...options.allow,
             /* Decoders write into the output, move the readers and adapt the models: mutable by design. */
             {
               from: "file",
@@ -73,7 +67,6 @@ export default defineConfig({
                 "RangeEncoder",
                 "Sorted",
                 "StreamState",
-                "ToolResult",
               ],
             },
             { from: "package", name: ["OmpResultView"], package: "@agntn/tools" },

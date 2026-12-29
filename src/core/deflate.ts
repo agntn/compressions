@@ -58,15 +58,22 @@ function u32be(data: Uint8Array, offset: number): number {
   );
 }
 
+/** Input, output and metadata shared by all members of a gzip stream. */
+interface GzipStream {
+  data: Uint8Array;
+  out: Output;
+  details: Details & { members?: number };
+}
+
 /**
  * Reads a zero-terminated Latin-1 string, as gzip stores the name and the comment.
  *
- * @param data - The bytes.
- * @param start - Where it starts.
- * @param out - The output, for errors.
+ * @param stream - The gzip stream.
+ * @param start - Where the string starts.
  * @returns {[string, number]} The text and the offset after its zero byte.
  */
-function latin1(data: Uint8Array, start: number, out: Output): [string, number] {
+function latin1(stream: Readonly<GzipStream>, start: number): [string, number] {
+  const { data, out } = stream;
   const end = data.indexOf(0, start);
   if (end === -1) throw out.fail("gzip header field has no terminating zero", start);
   let text = "";
@@ -77,11 +84,11 @@ function latin1(data: Uint8Array, start: number, out: Output): [string, number] 
 /**
  * Checks the fixed part of a gzip member header: magic, method and reserved flags.
  *
- * @param data - The input.
+ * @param stream - The gzip stream.
  * @param start - Offset of the member.
- * @param out - The output, for errors.
  */
-function checkGzipStart(data: Uint8Array, start: number, out: Output): void {
+function checkGzipStart(stream: Readonly<GzipStream>, start: number): void {
+  const { data, out } = stream;
   if (data.length - start < 18) throw out.fail("too short for a gzip member", start);
   if (data[start] !== 0x1f || data[start + 1] !== 0x8b) throw out.fail("not a gzip member", start);
   if (data[start + 2] !== 8) {
@@ -100,21 +107,22 @@ function checkGzipStart(data: Uint8Array, start: number, out: Output): void {
 /**
  * Reads the optional fields of a gzip header: extra, name, comment and header CRC.
  *
- * @param data - The input.
  * @param start - Offset of the member.
- * @param out - The output, for errors.
- * @param fields - Collects what the header says.
+ * @param fields - Receives the header fields.
+ * @param stream - The gzip stream.
  * @returns {number} Offset of the deflate data.
  */
-function readGzipFields(data: Uint8Array, start: number, out: Output, fields: Details): number {
+function readGzipFields(start: number, fields: Details, stream: Readonly<GzipStream>): number {
+  const { data, out } = stream;
   const flags = data[start + 3]!;
   let offset = start + 10;
   if (flags & FEXTRA) {
-    fields["extra"] = data[offset]! | (data[offset + 1]! << 8);
-    offset += 2 + (fields["extra"] as number);
+    const extra = data[offset]! | (data[offset + 1]! << 8);
+    fields["extra"] = extra;
+    offset += 2 + extra;
   }
-  if (flags & FNAME) [fields["name"], offset] = latin1(data, offset, out);
-  if (flags & FCOMMENT) [fields["comment"], offset] = latin1(data, offset, out);
+  if (flags & FNAME) [fields["name"], offset] = latin1(stream, offset);
+  if (flags & FCOMMENT) [fields["comment"], offset] = latin1(stream, offset);
   if (flags & FHCRC) {
     const stored = data[offset]! | (data[offset + 1]! << 8);
     if ((u32be(crc32(data.subarray(start, offset)), 0) & 0xffff) !== stored) {
@@ -136,12 +144,12 @@ function readGzipFields(data: Uint8Array, start: number, out: Output, fields: De
 /**
  * Checks a member's CRC-32 and size against what came out.
  *
- * @param data - The input.
  * @param end - Offset after the member's deflate data.
  * @param member - What the member decompressed to.
- * @param out - The output, for errors.
+ * @param stream - The gzip stream.
  */
-function checkGzipTrailer(data: Uint8Array, end: number, member: Uint8Array, out: Output): void {
+function checkGzipTrailer(end: number, member: Uint8Array, stream: Readonly<GzipStream>): void {
+  const { data, out } = stream;
   if (end + 8 > data.length) throw out.fail("gzip member ends before its CRC-32 and size");
   if (u32le(data, end) !== u32be(crc32(member), 0)) {
     throw new ChecksumError("deflate", "gzip CRC-32 does not match", {
@@ -160,22 +168,21 @@ function checkGzipTrailer(data: Uint8Array, end: number, member: Uint8Array, out
 /**
  * Reads one gzip member from `start`: header, deflate data, CRC-32 and size.
  *
- * @param data - The input.
+ * @param stream - Receives the bytes, first header fields and member count.
  * @param start - Offset of the member's first byte.
- * @param out - Receives the bytes.
- * @param details - Collects the header fields of the first member and the member count.
  * @returns {number} Offset after the member.
  */
-function gunzipMember(data: Uint8Array, start: number, out: Output, details: Details): number {
-  checkGzipStart(data, start, out);
+function gunzipMember(stream: Readonly<GzipStream>, start: number): number {
+  const { data, out, details } = stream;
+  checkGzipStart(stream, start);
   const fields: Details = {};
-  const offset = readGzipFields(data, start, out, fields);
-  const members = (details["members"] as number | undefined) ?? 0;
+  const offset = readGzipFields(start, fields, stream);
+  const members = details.members ?? 0;
   if (members === 0) Object.assign(details, fields);
   const from = out.length;
   const end = inflateInto(data, offset, out);
-  checkGzipTrailer(data, end, out.bytes.subarray(from, out.length), out);
-  details["members"] = members + 1;
+  checkGzipTrailer(end, out.bytes.subarray(from, out.length), stream);
+  details.members = members + 1;
   return end + 8;
 }
 
@@ -188,9 +195,10 @@ function gunzipMember(data: Uint8Array, start: number, out: Output, details: Det
  */
 function gunzip(data: Uint8Array, out: Output): Details {
   const details: Details = {};
-  let offset = gunzipMember(data, 0, out, details);
+  const stream = { data, out, details };
+  let offset = gunzipMember(stream, 0);
   while (offset + 1 < data.length && data[offset] === 0x1f && data[offset + 1] === 0x8b) {
-    offset = gunzipMember(data, offset, out, details);
+    offset = gunzipMember(stream, offset);
   }
   // gzip pads tapes with zeros after the last member; anything else is trailing data.
   let end = data.length;

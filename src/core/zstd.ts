@@ -69,12 +69,14 @@ class BackwardReader {
   private readonly out: Output;
 
   /**
-   * @param data - The input.
-   * @param start - First byte of the stream.
-   * @param end - Offset after its last byte.
-   * @param out - The output, for errors.
+   * @param stream - The bytes of one entropy stream.
    */
-  constructor(data: Uint8Array, start: number, end: number, out: Output) {
+  constructor(stream: Readonly<Section>) {
+    const {
+      frame: { data, out },
+      start,
+      end,
+    } = stream;
     this.data = data;
     this.start = start;
     this.out = out;
@@ -222,12 +224,14 @@ class ForwardBits {
   bit: number;
 
   /**
-   * @param data - The input.
-   * @param start - First byte.
-   * @param end - Offset it may not pass.
-   * @param out - The output, for errors.
+   * @param section - The table description and the bytes that follow it.
    */
-  constructor(data: Uint8Array, start: number, end: number, out: Output) {
+  constructor(section: Readonly<Section>) {
+    const {
+      frame: { data, out },
+      start,
+      end,
+    } = section;
     this.data = data;
     this.start = start;
     this.end = end;
@@ -266,20 +270,15 @@ class ForwardBits {
 }
 
 /**
- * Reads one probability of an FSE table description, in the variable width the space left sets.
+ * Reads an FSE count using the bit width of the remaining probability.
  *
  * @param bits - The reader.
- * @param threshold - Half the range the value can take.
  * @param remaining - Probability left to hand out, plus one.
- * @param width - Bits of the long form.
  * @returns {number} The probability: a count, or -1 for "less than one".
  */
-function readProbability(
-  bits: ForwardBits,
-  threshold: number,
-  remaining: number,
-  width: number,
-): number {
+function readProbability(bits: ForwardBits, remaining: number): number {
+  const width = 32 - Math.clz32(remaining);
+  const threshold = 1 << (width - 1);
   const max = 2 * threshold - 1 - remaining;
   const low = bits.peek(width - 1);
   if (low < max) {
@@ -302,38 +301,34 @@ function readZeroRun(bits: ForwardBits): number {
   return zeros;
 }
 
+interface FseLimits {
+  maxSymbol: number;
+  maxLog: number;
+}
+
 /**
  * Reads an FSE table description, as FSE_readNCount does.
  *
- * @param data - The input.
- * @param start - Where it starts.
- * @param end - Offset it may not pass.
- * @param maxSymbol - Largest symbol the table may describe.
- * @param maxLog - Largest accuracy log allowed.
- * @param out - The output, for errors.
+ * @param section - The bytes available from the start of the description.
+ * @param limits - Largest symbol and accuracy log allowed for this table.
  * @returns {[FseTable, number]} The table and the offset after the description.
  */
-function readFseTable(
-  data: Uint8Array,
-  start: number,
-  end: number,
-  maxSymbol: number,
-  maxLog: number,
-  out: Output,
-): [FseTable, number] {
-  const bits = new ForwardBits(data, start, end, out);
+function readFseTable(section: Readonly<Section>, limits: Readonly<FseLimits>): [FseTable, number] {
+  const {
+    frame: { out },
+    start,
+  } = section;
+  const { maxSymbol, maxLog } = limits;
+  const bits = new ForwardBits(section);
   const log = bits.take(4) + 5;
   if (log > maxLog) throw out.fail(`FSE accuracy log ${log} is too big`, start);
   const probabilities: number[] = [];
   let remaining = (1 << log) + 1;
-  let threshold = 1 << log;
-  let width = log + 1;
   while (remaining > 1 && probabilities.length <= maxSymbol) {
-    const count = readProbability(bits, threshold, remaining, width);
+    const count = readProbability(bits, remaining);
     remaining -= Math.abs(count);
     probabilities.push(count);
     if (count === 0) probabilities.push(...Array.from({ length: readZeroRun(bits) }, () => 0));
-    for (; remaining < threshold; threshold >>>= 1) width--;
   }
   if (remaining !== 1 || probabilities.length > maxSymbol + 1)
     throw out.fail("FSE table probabilities do not add up", start);
@@ -386,15 +381,13 @@ function huffmanTable(read: readonly number[], out: Output): HuffmanTable {
 /**
  * Decodes the FSE coded Huffman weights: two states in turn until the stream runs out.
  *
- * @param data - The input.
- * @param start - First byte of the table description.
- * @param end - Offset after the weights.
- * @param out - The output, for errors.
+ * @param section - The table description and the encoded weights.
  * @returns {number[]} The weights.
  */
-function fseWeights(data: Uint8Array, start: number, end: number, out: Output): number[] {
-  const [table, tableEnd] = readFseTable(data, start, end, 255, 6, out);
-  const reader = new BackwardReader(data, tableEnd, end, out);
+function fseWeights(section: Readonly<Section>): number[] {
+  const { frame, start, end } = section;
+  const [table, tableEnd] = readFseTable(section, { maxSymbol: 255, maxLog: 6 });
+  const reader = new BackwardReader({ frame, start: tableEnd, end });
   const states = [reader.bits(table.log), reader.bits(table.log)];
   const weights: number[] = [];
   for (let turn = 0; weights.length < 255; turn ^= 1) {
@@ -406,30 +399,24 @@ function fseWeights(data: Uint8Array, start: number, end: number, out: Output): 
       return weights;
     }
   }
-  throw out.fail("too many Huffman weights", start);
+  throw frame.out.fail("too many Huffman weights", start);
 }
 
 /**
  * Reads a Huffman tree description: weights in 4 bits each, or FSE coded.
  *
- * @param data - The input.
- * @param start - Where it starts.
- * @param end - Offset it may not pass.
- * @param out - The output, for errors.
+ * @param section - The compressed literals starting at the tree description.
  * @returns {[HuffmanTable, number]} The table and the offset after the description.
  */
-function readHuffmanTable(
-  data: Uint8Array,
-  start: number,
-  end: number,
-  out: Output,
-): [HuffmanTable, number] {
+function readHuffmanTable(section: Readonly<Section>): [HuffmanTable, number] {
+  const { frame, start, end } = section;
+  const { data, out } = frame;
   const header = data[start]!;
   const length = header >= 128 ? Math.ceil((header - 127) / 2) : header;
   if (start + 1 + length > end) throw out.fail("Huffman weights run past the block", start);
   if (header < 128)
     return [
-      huffmanTable(fseWeights(data, start + 1, start + 1 + length, out), out),
+      huffmanTable(fseWeights({ frame, start: start + 1, end: start + 1 + length }), out),
       start + 1 + length,
     ];
   const weights = Array.from({ length: header - 127 }, (_, i) => {
@@ -440,24 +427,14 @@ function readHuffmanTable(
 }
 
 /**
- * Decodes one Huffman coded stream of `count` literals.
+ * Decodes one Huffman stream into its part of the literals buffer.
  *
- * @param data - The input.
- * @param start - First byte of the stream.
- * @param end - Offset after it.
- * @param table - The Huffman table.
- * @param literals - Receives the literals at their place.
- * @param out - The output, for errors.
+ * @param stream - The compressed bytes and their Huffman table.
+ * @param literals - Receives the decoded literals.
  */
-function decodeHuffmanStream(
-  data: Uint8Array,
-  start: number,
-  end: number,
-  table: Readonly<HuffmanTable>,
-  literals: Uint8Array,
-  out: Output,
-): void {
-  const reader = new BackwardReader(data, start, end, out);
+function decodeHuffmanStream(stream: Readonly<HuffmanStream>, literals: Uint8Array): void {
+  const { table } = stream;
+  const reader = new BackwardReader(stream);
   for (let i = 0; i < literals.length; i++) {
     const index = reader.peek(table.log);
     literals[i] = table.symbols[index]!;
@@ -466,32 +443,48 @@ function decodeHuffmanStream(
   reader.done();
 }
 
+interface DecoderInput {
+  data: Uint8Array;
+  out: Output;
+}
+
+interface FrameInput extends DecoderInput {
+  header: Readonly<FrameHeader>;
+  frameStart: number;
+}
+
 /** Tables and offsets a frame carries from one block to the next. */
-interface FrameState {
+interface FrameState extends FrameInput {
   huffman?: HuffmanTable;
   literalLengths?: FseTable;
   offsets?: FseTable;
   matchLengths?: FseTable;
   reps: [number, number, number];
-  windowSize: number;
-  frameStart: number;
+}
+
+/** Byte offsets in one frame, with an exclusive end. */
+interface Section {
+  frame: FrameState;
+  start: number;
+  end: number;
+}
+
+interface HuffmanStream extends Section {
+  table: Readonly<HuffmanTable>;
 }
 
 /**
  * Reads the literals of a raw or RLE literals section.
  *
- * @param data - The input.
- * @param start - Where the section starts.
- * @param end - End of the block.
- * @param out - The output, for errors.
+ * @param block - The block starting at the literals header.
  * @returns {[Uint8Array, number]} The literals and the offset after the section.
  */
-function plainLiterals(
-  data: Uint8Array,
-  start: number,
-  end: number,
-  out: Output,
-): [Uint8Array, number] {
+function plainLiterals(block: Readonly<Section>): [Uint8Array, number] {
+  const {
+    frame: { data, out },
+    start,
+    end,
+  } = block;
   const first = data[start]!;
   const format = (first >>> 2) & 3;
   const header = format === 1 ? 2 : format === 3 ? 3 : 1;
@@ -507,18 +500,20 @@ function plainLiterals(
 /**
  * Reads the sizes in a compressed literals header.
  *
- * @param data - The input.
- * @param start - Where the section starts.
- * @param end - End of the block.
- * @param out - The output, for errors.
+ * @param block - The block starting at the literals header.
  * @returns {{ size: number; compressed: number; streams: number; header: number }} The sizes and the stream count.
  */
-function literalsHeader(
-  data: Uint8Array,
-  start: number,
-  end: number,
-  out: Output,
-): { size: number; compressed: number; streams: number; header: number } {
+function literalsHeader(block: Readonly<Section>): {
+  size: number;
+  compressed: number;
+  streams: number;
+  header: number;
+} {
+  const {
+    frame: { data, out },
+    start,
+    end,
+  } = block;
   const format = (data[start]! >>> 2) & 3;
   const header = [3, 3, 4, 5][format]!;
   const sizeBits = [10, 10, 14, 18][format]!;
@@ -536,21 +531,12 @@ function literalsHeader(
 /**
  * Decodes the four Huffman streams after their jump table.
  *
- * @param data - The input.
- * @param pos - Offset of the jump table.
- * @param end - End of the literals section.
- * @param table - The Huffman table.
+ * @param streams - The jump table, compressed bytes and shared Huffman table.
  * @param literals - Receives the literals.
- * @param out - The output, for errors.
  */
-function fourStreams(
-  data: Uint8Array,
-  pos: number,
-  end: number,
-  table: Readonly<HuffmanTable>,
-  literals: Uint8Array,
-  out: Output,
-): void {
+function fourStreams(streams: Readonly<HuffmanStream>, literals: Uint8Array): void {
+  const { frame, start: pos, end, table } = streams;
+  const { data, out } = frame;
   if (pos + 6 > end) throw out.fail("jump table runs past the literals", pos);
   const lengths = [0, 2, 4].map((at) => data[pos + at]! | (data[pos + at + 1]! << 8));
   const segment = Math.ceil(literals.length / 4);
@@ -561,12 +547,8 @@ function fourStreams(
     if (length < 0 || at + length > end)
       throw out.fail("literal streams run past their section", at);
     decodeHuffmanStream(
-      data,
-      at,
-      at + length,
-      table,
+      { frame, start: at, end: at + length, table },
       literals.subarray(i * segment, i < 3 ? (i + 1) * segment : literals.length),
-      out,
     );
     at += length;
   }
@@ -575,68 +557,61 @@ function fourStreams(
 /**
  * Reads the literals section of a compressed block.
  *
- * @param data - The input.
- * @param start - Where the section starts.
- * @param end - End of the block.
- * @param state - The frame's carried tables.
- * @param out - The output, for errors.
+ * @param block - The compressed block and its frame's tables.
  * @returns {[Uint8Array, number]} The literals and the offset after the section.
  */
-function readLiterals(
-  data: Uint8Array,
-  start: number,
-  end: number,
-  state: FrameState,
-  out: Output,
-): [Uint8Array, number] {
-  const type = data[start]! & 3;
-  if (type <= 1) return plainLiterals(data, start, end, out);
-  const { size, compressed, streams, header } = literalsHeader(data, start, end, out);
+function readLiterals(block: Readonly<Section>): [Uint8Array, number] {
+  const { frame, start } = block;
+  const type = frame.data[start]! & 3;
+  if (type <= 1) return plainLiterals(block);
+  const { size, compressed, streams, header } = literalsHeader(block);
   let pos = start + header;
   const sectionEnd = pos + compressed;
-  if (type === 2) [state.huffman, pos] = readHuffmanTable(data, pos, sectionEnd, out);
-  if (!state.huffman) throw out.fail("treeless literals with no earlier Huffman table", start);
+  if (type === 2) [frame.huffman, pos] = readHuffmanTable({ frame, start: pos, end: sectionEnd });
+  if (!frame.huffman)
+    throw frame.out.fail("treeless literals with no earlier Huffman table", start);
   const literals = new Uint8Array(size);
-  if (streams === 1) decodeHuffmanStream(data, pos, sectionEnd, state.huffman, literals, out);
-  else fourStreams(data, pos, sectionEnd, state.huffman, literals, out);
+  const stream = { frame, start: pos, end: sectionEnd, table: frame.huffman };
+  if (streams === 1) decodeHuffmanStream(stream, literals);
+  else fourStreams(stream, literals);
   return [literals, sectionEnd];
 }
 
-/** One sequence table's mode inputs: its default distribution, limits and the table before. */
-interface TableKind {
+/** Default distribution and limits for one kind of sequence table. */
+interface TableKind extends FseLimits {
   defaults: readonly number[];
   log: number;
-  maxSymbol: number;
-  maxLog: number;
 }
 
 const LITERAL_LENGTH_KIND: TableKind = { defaults: LL_DEFAULT, log: 6, maxSymbol: 35, maxLog: 9 };
 const OFFSET_KIND: TableKind = { defaults: OF_DEFAULT, log: 5, maxSymbol: 31, maxLog: 8 };
 const MATCH_LENGTH_KIND: TableKind = { defaults: ML_DEFAULT, log: 6, maxSymbol: 52, maxLog: 9 };
 
+interface TableMode {
+  mode: number;
+  kind: Readonly<TableKind>;
+  previous: FseTable | undefined;
+}
+
 /**
  * Reads one of the three sequence tables by its mode.
  *
- * @param mode - 0 predefined, 1 RLE, 2 FSE coded, 3 repeat.
- * @param data - The input.
- * @param pos - Where its description starts.
- * @param end - End of the block.
- * @param kind - Which table.
- * @param previous - The table the previous block used.
- * @param out - The output, for errors.
+ * @param section - The bytes left in the sequences section.
+ * @param options - The mode, table kind and previous table for repeat mode.
  * @returns {[FseTable, number]} The table and the offset after its description.
  */
 function sequenceTable(
-  mode: number,
-  data: Uint8Array,
-  pos: number,
-  end: number,
-  kind: Readonly<TableKind>,
-  previous: FseTable | undefined,
-  out: Output,
+  section: Readonly<Section>,
+  options: Readonly<TableMode>,
 ): [FseTable, number] {
+  const {
+    frame: { data, out },
+    start: pos,
+    end,
+  } = section;
+  const { mode, kind, previous } = options;
   if (mode === 0) return [fseTable(kind.defaults, kind.log), pos];
-  if (mode === 2) return readFseTable(data, pos, end, kind.maxSymbol, kind.maxLog, out);
+  if (mode === 2) return readFseTable(section, kind);
   if (mode === 3) {
     if (!previous) throw out.fail("repeat mode with no earlier table", pos);
     return [previous, pos];
@@ -663,18 +638,12 @@ function sequenceCount(data: Uint8Array, pos: number): [number, number] {
  * Turns an offset value into a distance, moving the three repeat offsets as RFC 8878 says.
  *
  * @param state - The frame state whose repeat offsets change.
- * @param offsetValue - The decoded offset value.
- * @param literalLength - The sequence's literal length, which shifts the repeat codes when 0.
- * @param out - The output, for errors.
+ * @param sequence - The decoded offset value and literal length.
  * @returns {number} The distance.
  */
-function applyOffset(
-  state: FrameState,
-  offsetValue: number,
-  literalLength: number,
-  out: Output,
-): number {
-  const { reps } = state;
+function applyOffset(state: FrameState, sequence: Readonly<Sequence>): number {
+  const { reps, out } = state;
+  const { offsetValue, literalLength } = sequence;
   if (offsetValue > 3) {
     reps.unshift(offsetValue - 3);
     reps.length = 3;
@@ -690,11 +659,18 @@ function applyOffset(
   return offset;
 }
 
+interface Sequence {
+  offsetValue: number;
+  matchLength: number;
+  literalLength: number;
+}
+
 /** The three FSE states of the sequence decoder and their tables. */
 class SequenceDecoder {
   private readonly reader: BackwardReader;
   private readonly tables: readonly [FseTable, FseTable, FseTable];
   private readonly states: [number, number, number];
+  private readonly sequence: Sequence = { offsetValue: 0, matchLength: 0, literalLength: 0 };
 
   /**
    * @param reader - The backward reader over the sequence bitstream.
@@ -713,18 +689,19 @@ class SequenceDecoder {
   /**
    * Decodes one sequence: offset value, match length, literal length.
    *
-   * @returns {[number, number, number]} Offset value, match length and literal length.
+   * @returns {Readonly<Sequence>} The sequence, reused on the next call.
    */
-  next(): [number, number, number] {
+  next(): Readonly<Sequence> {
+    const { sequence } = this;
     const [ll, of, ml] = this.states;
     const llCode = this.tables[0].symbols[ll]!;
     const ofCode = this.tables[1].symbols[of]!;
     const mlCode = this.tables[2].symbols[ml]!;
     if (llCode > 35 || mlCode > 52) throw this.reader.failure("sequence code out of range");
-    const offsetValue = 2 ** ofCode + this.reader.bits(ofCode);
-    const matchLength = ML_BASE[mlCode]! + this.reader.bits(ML_BITS[mlCode]!);
-    const literalLength = LL_BASE[llCode]! + this.reader.bits(LL_BITS[llCode]!);
-    return [offsetValue, matchLength, literalLength];
+    sequence.offsetValue = 2 ** ofCode + this.reader.bits(ofCode);
+    sequence.matchLength = ML_BASE[mlCode]! + this.reader.bits(ML_BITS[mlCode]!);
+    sequence.literalLength = LL_BASE[llCode]! + this.reader.bits(LL_BITS[llCode]!);
+    return sequence;
   }
 
   /** Moves the states on, in RFC 8878's order: literal length, match length, offset. */
@@ -739,6 +716,7 @@ class SequenceDecoder {
 
 /** The literals of a block and how many sequences took so far. */
 interface LiteralCursor {
+  frame: FrameState;
   bytes: Uint8Array;
   used: number;
 }
@@ -746,23 +724,18 @@ interface LiteralCursor {
 /**
  * Executes one sequence: copies its literals, then its match.
  *
- * @param out - The output.
- * @param literals - The block's literals and how many are used.
- * @param state - The frame's window.
- * @param sequence - Offset, match length and literal length.
+ * @param literals - The frame and its remaining literals.
+ * @param offset - Match distance after resolving repeat offsets.
+ * @param sequence - The literal and match lengths to copy.
  */
-function execute(
-  out: Output,
-  literals: LiteralCursor,
-  state: FrameState,
-  sequence: Readonly<[number, number, number]>,
-): void {
-  const [offset, matchLength, literalLength] = sequence;
+function execute(literals: LiteralCursor, offset: number, sequence: Readonly<Sequence>): void {
+  const { out, frameStart, header } = literals.frame;
+  const { matchLength, literalLength } = sequence;
   if (literals.used + literalLength > literals.bytes.length)
     throw out.fail("sequence takes more literals than there are");
   out.append(literals.bytes.subarray(literals.used, literals.used + literalLength));
   literals.used += literalLength;
-  if (offset > Math.min(out.length - state.frameStart, state.windowSize))
+  if (offset > Math.min(out.length - frameStart, header.windowSize))
     throw out.fail(`offset ${offset} reaches before the window`);
   out.copy(offset, matchLength);
 }
@@ -770,84 +743,54 @@ function execute(
 /**
  * Reads the three sequence tables after the modes byte.
  *
- * @param data - The input.
- * @param pos - Offset of the modes byte.
- * @param end - End of the block.
- * @param state - The frame's carried tables, updated.
- * @param out - The output, for errors.
+ * @param section - The sequences section starting at the modes byte.
  * @returns {[[FseTable, FseTable, FseTable], number]} The tables and the offset of the bitstream.
  */
-function sequenceTables(
-  data: Uint8Array,
-  pos: number,
-  end: number,
-  state: FrameState,
-  out: Output,
-): [[FseTable, FseTable, FseTable], number] {
-  const modes = data[pos]!;
-  if (modes & 3) throw out.fail("reserved sequence mode bits are set", pos);
-  let at = pos + 1;
-  [state.literalLengths, at] = sequenceTable(
-    modes >>> 6,
-    data,
-    at,
-    end,
-    LITERAL_LENGTH_KIND,
-    state.literalLengths,
-    out,
-  );
-  [state.offsets, at] = sequenceTable(
-    (modes >>> 4) & 3,
-    data,
-    at,
-    end,
-    OFFSET_KIND,
-    state.offsets,
-    out,
-  );
-  [state.matchLengths, at] = sequenceTable(
-    (modes >>> 2) & 3,
-    data,
-    at,
-    end,
-    MATCH_LENGTH_KIND,
-    state.matchLengths,
-    out,
-  );
-  return [[state.literalLengths, state.offsets, state.matchLengths], at];
+function sequenceTables(section: Readonly<Section>): [[FseTable, FseTable, FseTable], number] {
+  const { frame, start, end } = section;
+  const modes = frame.data[start]!;
+  if (modes & 3) throw frame.out.fail("reserved sequence mode bits are set", start);
+  const cursor = { frame, start: start + 1, end };
+  [frame.literalLengths, cursor.start] = sequenceTable(cursor, {
+    mode: modes >>> 6,
+    kind: LITERAL_LENGTH_KIND,
+    previous: frame.literalLengths,
+  });
+  [frame.offsets, cursor.start] = sequenceTable(cursor, {
+    mode: (modes >>> 4) & 3,
+    kind: OFFSET_KIND,
+    previous: frame.offsets,
+  });
+  [frame.matchLengths, cursor.start] = sequenceTable(cursor, {
+    mode: (modes >>> 2) & 3,
+    kind: MATCH_LENGTH_KIND,
+    previous: frame.matchLengths,
+  });
+  return [[frame.literalLengths, frame.offsets, frame.matchLengths], cursor.start];
 }
 
 /**
- * Decodes the sequences of a compressed block and executes them into `out`.
+ * Decodes a block's sequences and writes the result to the frame's output.
  *
- * @param data - The input.
- * @param start - Where the sequences section starts.
- * @param end - End of the block.
+ * @param section - The sequences section, from its count through the last bitstream.
  * @param literals - The block's literals.
- * @param state - The frame's carried tables and offsets.
- * @param out - Receives the bytes.
  */
-function executeSequences(
-  data: Uint8Array,
-  start: number,
-  end: number,
-  literals: Uint8Array,
-  state: FrameState,
-  out: Output,
-): void {
+function executeSequences(section: Readonly<Section>, literals: Uint8Array): void {
+  const { frame, start, end } = section;
+  const { data, out } = frame;
   if (start >= end) throw out.fail("sequences section is missing", start);
   const [count, pos] = sequenceCount(data, start);
-  const used: LiteralCursor = { bytes: literals, used: 0 };
+  const used: LiteralCursor = { frame, bytes: literals, used: 0 };
   if (count === 0 && pos !== end) throw out.fail("bytes after an empty sequences section", pos);
   if (count > 0) {
-    const [tables, at] = sequenceTables(data, pos, end, state, out);
-    const reader = new BackwardReader(data, at, end, out);
+    const [tables, at] = sequenceTables({ frame, start: pos, end });
+    const reader = new BackwardReader({ frame, start: at, end });
     const decoder = new SequenceDecoder(reader, tables);
     for (let i = 0; i < count; i++) {
-      const [offsetValue, matchLength, literalLength] = decoder.next();
-      const offset = applyOffset(state, offsetValue, literalLength, out);
+      const sequence = decoder.next();
+      const offset = applyOffset(frame, sequence);
       if (i < count - 1) decoder.update();
-      execute(out, used, state, [offset, matchLength, literalLength]);
+      execute(used, offset, sequence);
     }
     reader.done();
   }
@@ -863,15 +806,20 @@ interface FrameHeader {
   end: number;
 }
 
+interface HeaderField {
+  at: number;
+  size: number;
+}
+
 /**
  * Reads a little-endian integer of 0 to 8 bytes.
  *
  * @param data - The input.
- * @param at - Where it starts.
- * @param size - How many bytes.
+ * @param field - Byte offset and size in the frame header.
  * @returns {number} The value.
  */
-function littleEndian(data: Uint8Array, at: number, size: number): number {
+function littleEndian(data: Uint8Array, field: Readonly<HeaderField>): number {
+  const { at, size } = field;
   let value = 0;
   for (let i = size - 1; i >= 0; i--) value = value * 256 + data[at + i]!;
   return value;
@@ -881,13 +829,12 @@ function littleEndian(data: Uint8Array, at: number, size: number): number {
  * Reads the frame content size field, which stores 256 less in its two-byte form.
  *
  * @param data - The input.
- * @param at - Where the field starts.
- * @param size - Its size: 0, 1, 2, 4 or 8.
+ * @param field - Byte offset and size of the content size field.
  * @returns {number} The content size, or -1 when the frame does not say.
  */
-function contentSizeOf(data: Uint8Array, at: number, size: number): number {
-  if (size === 0) return -1;
-  return littleEndian(data, at, size) + (size === 2 ? 256 : 0);
+function contentSizeOf(data: Uint8Array, field: Readonly<HeaderField>): number {
+  if (field.size === 0) return -1;
+  return littleEndian(data, field) + (field.size === 2 ? 256 : 0);
 }
 
 /**
@@ -904,12 +851,12 @@ function windowOf(byte: number): number {
 /**
  * Reads a frame header: descriptor, window, dictionary id and content size.
  *
- * @param data - The input.
+ * @param input - The frame bytes and output for errors.
  * @param start - Offset of the frame header descriptor.
- * @param out - The output, for errors.
  * @returns {FrameHeader} What it says.
  */
-function readFrameHeader(data: Uint8Array, start: number, out: Output): FrameHeader {
+function readFrameHeader(input: Readonly<DecoderInput>, start: number): FrameHeader {
+  const { data, out } = input;
   const descriptor = data[start] ?? 0;
   if (descriptor & 8) throw out.fail("reserved frame header bit is set", start);
   const single = (descriptor & 0x20) !== 0;
@@ -918,14 +865,14 @@ function readFrameHeader(data: Uint8Array, start: number, out: Output): FrameHea
   const dictionaryBytes = [0, 1, 2, 4][descriptor & 3]!;
   const sizeBytes = [single ? 1 : 0, 2, 4, 8][descriptor >>> 6]!;
   if (pos + dictionaryBytes + sizeBytes > data.length) throw out.fail("unexpected end of data");
-  const dictionary = littleEndian(data, pos, dictionaryBytes);
+  const dictionary = littleEndian(data, { at: pos, size: dictionaryBytes });
   if (dictionary !== 0)
     throw new UnsupportedError("zstd", `frame needs dictionary ${dictionary}`, {
       offset: start,
       partial: out.take(),
     });
   pos += dictionaryBytes;
-  const contentSize = contentSizeOf(data, pos, sizeBytes);
+  const contentSize = contentSizeOf(data, { at: pos, size: sizeBytes });
   const windowSize = single ? contentSize : windowOf(windowByte);
   if (windowSize > WINDOW_MAX) {
     throw new UnsupportedError(
@@ -937,26 +884,24 @@ function readFrameHeader(data: Uint8Array, start: number, out: Output): FrameHea
   return { windowSize, contentSize, checksum: (descriptor & 4) !== 0, end: pos + sizeBytes };
 }
 
+interface BlockHeader {
+  pos: number;
+  header: number;
+}
+
 /**
  * Reads one block after its header.
  *
- * @param data - The input.
- * @param pos - Offset of the block content.
- * @param header - The block header: last flag, type and size.
- * @param state - The frame's carried tables.
- * @param out - Receives the bytes.
+ * @param frame - The frame's window, tables and output.
+ * @param block - The packed header and offset of the block content.
  * @returns {number} Offset after the block.
  */
-function readBlock(
-  data: Uint8Array,
-  pos: number,
-  header: number,
-  state: FrameState,
-  out: Output,
-): number {
+function readBlock(frame: FrameState, block: Readonly<BlockHeader>): number {
+  const { data, out } = frame;
+  const { pos, header } = block;
   const type = (header >>> 1) & 3;
   const size = header >>> 3;
-  const blockMax = Math.min(state.windowSize, BLOCK_MAX);
+  const blockMax = Math.min(frame.header.windowSize, BLOCK_MAX);
   const stored = type === 1 ? 1 : size;
   if (size > blockMax) throw out.fail("block is bigger than the window allows", pos - 3);
   if (pos + stored > data.length) throw out.fail("unexpected end of data");
@@ -964,7 +909,7 @@ function readBlock(
   const before = out.length;
   if (type === 0) out.append(data.subarray(pos, pos + size));
   else if (type === 1) out.copyByte(data[pos]!, size);
-  else executeCompressed(data, pos, pos + size, state, out);
+  else executeCompressed({ frame, start: pos, end: pos + size });
   if (out.length - before > blockMax)
     throw out.fail("block decodes past the window's block size", pos);
   return pos + stored;
@@ -973,40 +918,23 @@ function readBlock(
 /**
  * Reads a compressed block: literals, then sequences.
  *
- * @param data - The input.
- * @param start - Offset of the block content.
- * @param end - End of the block.
- * @param state - The frame's carried tables.
- * @param out - Receives the bytes.
+ * @param block - The compressed bytes after the block header.
  */
-function executeCompressed(
-  data: Uint8Array,
-  start: number,
-  end: number,
-  state: FrameState,
-  out: Output,
-): void {
-  const [literals, after] = readLiterals(data, start, end, state, out);
-  executeSequences(data, after, end, literals, state, out);
+function executeCompressed(block: Readonly<Section>): void {
+  const [literals, after] = readLiterals(block);
+  executeSequences({ frame: block.frame, start: after, end: block.end }, literals);
 }
 
 /**
  * Checks the content size and the content checksum at the end of a frame.
  *
- * @param data - The input.
+ * @param frame - The frame header and decoded bytes.
  * @param pos - Offset after the last block.
- * @param header - The frame header.
- * @param content - What the frame decompressed to.
- * @param out - The output, for errors.
  * @returns {number} Offset after the frame.
  */
-function checkFrame(
-  data: Uint8Array,
-  pos: number,
-  header: Readonly<FrameHeader>,
-  content: Uint8Array,
-  out: Output,
-): number {
+function checkFrame(frame: Readonly<FrameInput>, pos: number): number {
+  const { data, out, header, frameStart } = frame;
+  const content = out.bytes.subarray(frameStart, out.length);
   if (header.contentSize >= 0 && content.length !== header.contentSize) {
     throw new ChecksumError("zstd", "frame content size does not match", {
       offset: pos,
@@ -1033,17 +961,18 @@ function checkFrame(
 /**
  * Reads one frame from after its magic.
  *
- * @param data - The input.
+ * @param input - The compressed bytes, output and frame details.
  * @param start - Offset of the frame header descriptor.
- * @param out - Receives the bytes.
- * @param details - Collects the first frame's window and checksum flag, and the frame count.
  * @returns {number} Offset after the frame.
  */
-function readFrame(data: Uint8Array, start: number, out: Output, details: Details): number {
-  const header = readFrameHeader(data, start, out);
+function readFrame(input: Readonly<DecoderInput & { details: Details }>, start: number): number {
+  const { data, out, details } = input;
+  const header = readFrameHeader(input, start);
   const state: FrameState = {
+    data,
+    out,
     reps: [1, 4, 8],
-    windowSize: header.windowSize,
+    header,
     frameStart: out.length,
   };
   let pos = header.end;
@@ -1051,9 +980,9 @@ function readFrame(data: Uint8Array, start: number, out: Output, details: Detail
     if (pos + 3 > data.length) throw out.fail("unexpected end of data");
     const block = data[pos]! | (data[pos + 1]! << 8) | (data[pos + 2]! << 16);
     last = block & 1;
-    pos = readBlock(data, pos + 3, block, state, out);
+    pos = readBlock(state, { pos: pos + 3, header: block });
   }
-  pos = checkFrame(data, pos, header, out.bytes.subarray(state.frameStart, out.length), out);
+  pos = checkFrame(state, pos);
   details["window"] ??= header.windowSize;
   details["checksum"] ??= header.checksum;
   details["frames"] = Number(details["frames"] ?? 0) + 1;
@@ -1069,12 +998,13 @@ function readFrame(data: Uint8Array, start: number, out: Output, details: Detail
  */
 function decompress(data: Uint8Array, out: Output): Details {
   const details: Details = {};
+  const input = { data, out, details };
   let pos = 0;
   while (pos + 4 <= data.length) {
     const magic =
       (data[pos]! | (data[pos + 1]! << 8) | (data[pos + 2]! << 16) | (data[pos + 3]! << 24)) >>> 0;
     if (magic === MAGIC) {
-      pos = readFrame(data, pos + 4, out, details);
+      pos = readFrame(input, pos + 4);
     } else if ((magic & 0xfffffff0) === 0x184d2a50) {
       if (pos + 8 > data.length) throw out.fail("unexpected end of data");
       pos +=

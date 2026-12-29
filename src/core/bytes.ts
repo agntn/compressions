@@ -35,23 +35,20 @@ export function compressedBytes(data: unknown): Uint8Array {
 }
 
 /**
- * Reads an integer option inside a range, or its default.
+ * Zero is a value. Only `undefined` gets the default.
  *
  * @param name - Option name, for the error.
  * @param value - The value as passed.
- * @param min - Smallest allowed value.
- * @param max - Largest allowed value.
- * @param fallback - Value when it is absent.
- * @returns {number} The value.
+ * @param range - Inclusive bounds and the default.
+ * @returns {number} The checked value.
  */
 export function integerOption(
   name: string,
   value: unknown,
-  min: number,
-  max: number,
-  fallback: number,
+  range: Readonly<{ min: number; max: number; fallback: number }>,
 ): number {
-  if (value === undefined) return fallback;
+  if (value === undefined) return range.fallback;
+  const { min, max } = range;
   if (typeof value !== "number" || !Number.isInteger(value) || value < min || value > max) {
     throw new InvalidOptionError(name, value, `must be an integer from ${min} to ${max}`);
   }

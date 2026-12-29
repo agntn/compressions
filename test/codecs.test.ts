@@ -155,10 +155,10 @@ describe("outside readers take what this package writes", () => {
     ["lz4", ["-dc"], lz4, { container: "legacy" }],
     ["gzip", ["-dc"], lzw, {}],
   ];
-  it.each(tools)(
+  it.for(tools)(
     "%s %s reads it, when installed",
     { timeout: 60_000 },
-    (tool, args, format, options) => {
+    ([tool, args, format, options]) => {
       if (!hasTool(tool)) return;
       for (const [name, sample] of Object.entries(SAMPLES)) {
         if (tool === "lz4" && options["container"] === "legacy" && sample.length === 0) continue;
@@ -301,13 +301,13 @@ describe("broken streams", () => {
     return copy;
   };
 
-  it.each([
+  it.for([
     ["gzip CRC-32", deflate, { container: "gzip" }, -8],
     ["gzip size", deflate, { container: "gzip" }, -4],
     ["zlib Adler-32", deflate, { container: "zlib" }, -1],
     ["bzip2 stream CRC", bzip2, {}, -2],
     ["lz4 content checksum", lz4, {}, -1],
-  ] as const)("refuses a wrong %s with ChecksumError", (_, format, options, at) => {
+  ] as const)("refuses a wrong %s with ChecksumError", ([, format, options, at]) => {
     const packed = format.compress(text, options);
     expect(() => format.decompress(flipped(packed, packed.length + at), options)).toThrow(
       ChecksumError,
@@ -329,6 +329,28 @@ describe("broken streams", () => {
     );
     expect(() => zstd.decompress(flipped(packed, packed.length - 1))).toThrow(ChecksumError);
   });
+
+  const zstdFrame = (value: string) =>
+    zlib.zstdCompressSync(value, { params: { [zlib.constants.ZSTD_c_checksumFlag]: 1 } });
+
+  it.for([
+    ["gzip", deflate, (value: string) => deflate.compress(value, { container: "gzip" }), 8],
+    ["frame", lz4, (value: string) => lz4.compress(value), 4],
+    ["zstd", zstd, zstdFrame, 4],
+  ] as const)(
+    "locates a bad %s checksum in the second stream",
+    ([container, format, pack, tail]) => {
+      const pair = new Uint8Array([...pack("one "), ...pack("two")]);
+      const offset = pair.length - tail;
+      expect(() => format.decompress(flipped(pair, offset), { container })).toThrow(
+        expect.objectContaining({
+          name: "ChecksumError",
+          offset,
+          partial: new TextEncoder().encode("one two"),
+        }),
+      );
+    },
+  );
 
   const cutCases: Array<[string, Compression, Uint8Array]> = [
     ["deflate", deflate, deflate.compress(SAMPLES["large text"]!, { container: "gzip" })],
