@@ -466,11 +466,14 @@ class MsbWriter {
   }
 }
 
-/** Rotations sorted by their first `k` bytes: the order, and each rotation's rank class. */
+/** Rotations sorted by their first `k` bytes. */
 interface Sorted {
   order: Int32Array;
   rank: Int32Array;
+  /** Class boundaries spare the next pass a recount. */
+  starts: Int32Array;
   classes: number;
+  scratch?: Int32Array;
 }
 
 /**
@@ -483,42 +486,46 @@ function sortByByte(block: Uint8Array): Sorted {
   const n = block.length;
   const order = new Int32Array(n);
   const rank = new Int32Array(n);
-  const counts = new Int32Array(257);
-  for (const byte of block) counts[byte + 1]!++;
-  for (let i = 1; i < 257; i++) counts[i]! += counts[i - 1]!;
-  for (let i = 0; i < n; i++) order[counts[block[i]!]!++] = i;
+  const starts = new Int32Array(Math.max(257, n));
+  for (const byte of block) starts[byte + 1]!++;
+  for (let i = 1; i < 257; i++) starts[i]! += starts[i - 1]!;
+  for (let i = 0; i < n; i++) order[starts[block[i]!]!++] = i;
   let classes = 0;
+  starts[0] = 0;
   for (let i = 0; i < n; i++) {
-    if (i > 0 && block[order[i]!] !== block[order[i - 1]!]) classes++;
+    if (i > 0 && block[order[i]!] !== block[order[i - 1]!]) starts[++classes] = i;
     rank[order[i]!] = classes;
   }
-  return { order, rank, classes: classes + 1 };
+  return { order, rank, starts, classes: classes + 1 };
 }
 
 /**
- * Doubles the sorted prefix from `k` to `2k` bytes: a stable counting sort by the first half of
- * an order already sorted by the second half, then new rank classes.
+ * Sort by the first half without losing the order of the second.
  *
  * @param sorted - Rotations sorted by `k` bytes, changed in place.
  * @param k - Bytes sorted so far.
  */
 function doubleSort(sorted: Sorted, k: number): void {
-  const { order, rank } = sorted;
+  const { order, rank, starts } = sorted;
   const n = order.length;
-  const second = order.map((position) => (position - k + n) % n);
-  const counts = new Int32Array(sorted.classes + 1);
-  for (let i = 0; i < n; i++) counts[rank[i]! + 1]!++;
-  for (let i = 1; i <= sorted.classes; i++) counts[i]! += counts[i - 1]!;
-  for (const position of second) order[counts[rank[position]!]!++] = position;
-  const next = new Int32Array(n);
-  let classes = 0;
-  for (let i = 1; i < n; i++) {
-    const a = order[i - 1]!;
-    const b = order[i]!;
-    if (rank[a] !== rank[b] || rank[(a + k) % n] !== rank[(b + k) % n]) classes++;
-    next[b] = classes;
+  const nextOrder = sorted.scratch ?? new Int32Array(n);
+  for (const start of order) {
+    const position = start < k ? start + n - k : start - k;
+    nextOrder[starts[rank[position]!]!++] = position;
   }
-  sorted.rank = next;
+  const nextRank = order;
+  let classes = 0;
+  starts[0] = 0;
+  nextRank[nextOrder[0]!] = 0;
+  for (let i = 1; i < n; i++) {
+    const a = nextOrder[i - 1]!;
+    const b = nextOrder[i]!;
+    if (rank[a] !== rank[b] || rank[(a + k) % n] !== rank[(b + k) % n]) starts[++classes] = i;
+    nextRank[b] = classes;
+  }
+  sorted.order = nextOrder;
+  sorted.rank = nextRank;
+  sorted.scratch = rank;
   sorted.classes = classes + 1;
 }
 

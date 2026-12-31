@@ -1,7 +1,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import * as zlib from "node:zlib";
 import { crc32 } from "@agntn/hashes/crc";
-import { describe, expect, it } from "vite-plus/test";
+import { describe, expect, it, vi } from "vite-plus/test";
 import {
   ChecksumError,
   DecompressError,
@@ -120,6 +120,31 @@ describe("round trips", () => {
       new TextDecoder().decode(decompress("deflate", packed, { container: "gzip" }).bytes),
     ).toBe("zażółć");
   });
+});
+
+it("bounds bzip2 sort allocations even when rotations tie on every pass", () => {
+  const input = "ab".repeat(131_072);
+  let entries = 0;
+  class CountedInt32Array extends Int32Array {
+    constructor(length: number) {
+      super(length);
+      entries += this.length;
+    }
+  }
+
+  let packed: Uint8Array;
+  vi.stubGlobal("Int32Array", CountedInt32Array);
+  try {
+    packed = compress("bzip2", input, { level: 9 });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+
+  /** A round trip can't tell tied rotations apart. */
+  expect(packed.toHex()).toBe(
+    "425a6839314159265359aabb410700ffff81003000200020a9a082000040000e2ee48a70a1215576820e",
+  );
+  expect(entries).toBeLessThan(5 * input.length);
 });
 
 describe("outside readers take what this package writes", () => {
